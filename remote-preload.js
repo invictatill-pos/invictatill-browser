@@ -4,6 +4,20 @@ const { ipcRenderer } = require('electron');
 
 const MAX_USERNAME_LENGTH = 250;
 const MAX_PASSWORD_LENGTH = 500;
+const USERNAME_SELECTORS = [
+  'input[autocomplete~="username"]',
+  'input[autocomplete~="email"]',
+  'input[type="email"]',
+  'input[name*="user" i]',
+  'input[name*="login" i]',
+  'input[name*="account" i]',
+  'input[id*="user" i]',
+  'input[id*="login" i]',
+  'input[id*="email" i]',
+  'input[aria-label*="user" i]',
+  'input[aria-label*="email" i]',
+];
+const USERNAME_SELECTORS_WITH_FALLBACK = [...USERNAME_SELECTORS, 'input[type="text"], input[type="tel"]'];
 let autofillLookupStarted = false;
 let autofillCheckTimer = null;
 let autofillRetryCount = 0;
@@ -22,18 +36,22 @@ function usableInput(input) {
   );
 }
 
+function* openShadowRoots(root) {
+  const ownShadowRoot = root.shadowRoot;
+  if (ownShadowRoot && ownShadowRoot.mode === 'open') yield ownShadowRoot;
+  for (const element of root.querySelectorAll('*')) {
+    const shadowRoot = element.shadowRoot;
+    if (shadowRoot && shadowRoot.mode === 'open') yield shadowRoot;
+  }
+}
+
 function querySelectorAllDeep(root, selector) {
   const matches = [];
-  const pending = [root];
-  const visited = new Set();
-  while (pending.length) {
-    const scope = pending.shift();
-    if (!scope || visited.has(scope) || typeof scope.querySelectorAll !== 'function') continue;
-    visited.add(scope);
+  const scopes = [root];
+  for (let index = 0; index < scopes.length; index += 1) {
+    const scope = scopes[index];
     for (const element of scope.querySelectorAll(selector)) matches.push(element);
-    for (const element of scope.querySelectorAll('*')) {
-      if (element.shadowRoot && element.shadowRoot.mode === 'open') pending.push(element.shadowRoot);
-    }
+    for (const shadowRoot of openShadowRoots(scope)) scopes.push(shadowRoot);
   }
   return matches;
 }
@@ -62,27 +80,12 @@ function submittedPasswordInput(root) {
 }
 
 function usernameInput(root, strict) {
-  const selectors = [
-    'input[autocomplete~="username"]',
-    'input[autocomplete~="email"]',
-    'input[type="email"]',
-    'input[name*="user" i]',
-    'input[name*="login" i]',
-    'input[name*="account" i]',
-    'input[id*="user" i]',
-    'input[id*="login" i]',
-    'input[id*="email" i]',
-    'input[aria-label*="user" i]',
-    'input[aria-label*="email" i]',
-  ];
+  const selectors = strict ? USERNAME_SELECTORS : USERNAME_SELECTORS_WITH_FALLBACK;
+  const candidates = querySelectorAllDeep(root, selectors.join(', '));
   for (const selector of selectors) {
-    const input = querySelectorAllDeep(root, selector).find(usableInput);
+    const input = candidates.find((candidate) => candidate.matches(selector) && usableInput(candidate));
     if (input) return input;
   }
-  if (strict) return null;
-  const fallback = querySelectorAllDeep(root, 'input[type="text"], input[type="tel"]')
-    .find(usableInput);
-  if (fallback) return fallback;
   return null;
 }
 
@@ -202,20 +205,6 @@ function isLikelySubmitControl(control) {
   return /sign\s*in|log\s*in|continue|next|submit|register|create|save|confirm/i.test(label);
 }
 
-function observeCredentialRoots(root, observer, observedRoots) {
-  if (!root || observedRoots.has(root) || typeof root.querySelectorAll !== 'function') return;
-  observedRoots.add(root);
-  observer.observe(root, { childList: true, subtree: true });
-  if (root.shadowRoot && root.shadowRoot.mode === 'open') {
-    observeCredentialRoots(root.shadowRoot, observer, observedRoots);
-  }
-  for (const element of root.querySelectorAll('*')) {
-    if (element.shadowRoot && element.shadowRoot.mode === 'open') {
-      observeCredentialRoots(element.shadowRoot, observer, observedRoots);
-    }
-  }
-}
-
 function startCredentialObserver() {
   if (!isWebPage()) return;
   document.addEventListener('submit', (event) => {
@@ -248,13 +237,19 @@ function startCredentialObserver() {
     scheduleAutofillReset();
     for (const record of records) {
       for (const node of record.addedNodes) {
-        if (node instanceof Element || node instanceof DocumentFragment) {
-          observeCredentialRoots(node, observer, observedRoots);
-        }
+        if (!(node instanceof Element) || !node.isConnected) continue;
+        for (const shadowRoot of openShadowRoots(node)) observeRoot(shadowRoot);
       }
     }
   });
-  observeCredentialRoots(document.documentElement, observer, observedRoots);
+  // Each observer already covers the entire light DOM under its root.
+  function observeRoot(root) {
+    if (observedRoots.has(root)) return;
+    observedRoots.add(root);
+    observer.observe(root, { childList: true, subtree: true });
+    for (const shadowRoot of openShadowRoots(root)) observeRoot(shadowRoot);
+  }
+  observeRoot(document);
   scheduleAutofill();
 }
 

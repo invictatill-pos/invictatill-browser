@@ -13,11 +13,11 @@ const { chooseRememberedTab } = require('../workspace-state');
 const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8').replace(/\r\n/g, '\n');
 const functionNames = [
   'getWorkspaceTabs', 'rememberWorkspaceTab', 'activateWorkspace',
-  'safeViewSetVisible', 'splitSecondaryTab', 'resizeTabViewToCurrentLayout',
+  'safeViewSetVisible', 'setViewBounds', 'splitSecondaryTab', 'resizeTabViewToCurrentLayout',
   'minimumViewLayout', 'normalizeViewLayout', 'viewBoundsForLayout', 'resizeViews',
   'setViewLayout', 'setViewVisible', 'setSplitScreen', 'switchTab', 'attachTabEvents',
   'hasPendingHttpAuthForTab', 'completeHttpAuthRequest', 'cancelHttpAuthRequestsForTab',
-  'cancelHttpAuthRequestsForContents', 'attachHttpAuthLifecycle',
+  'cancelHttpAuthRequestsForContents', 'attachHttpAuthLifecycle', 'applyTabBackgroundThrottling',
 ];
 const implementations = functionNames.map((name) => {
   const start = source.indexOf('function ' + name + '(');
@@ -32,10 +32,12 @@ function nativeView() {
   contents.isDestroyed = () => false;
   contents.setZoomFactor = () => {};
   contents.setWindowOpenHandler = () => {};
+  contents.invalidate = () => {};
   return {
     webContents: contents,
     visible: false,
-    bounds: null,
+    bounds: { x: 0, y: 0, width: 0, height: 0 },
+    getBounds() { return this.bounds; },
     setVisible(value) { this.visible = value; },
     setBounds(value) { this.bounds = { ...value }; },
   };
@@ -54,6 +56,7 @@ function fixture() {
     FULLSCREEN_VIEW_LAYOUT: { top: 0, left: 0 },
     viewLayout: { top: 128, left: 48, right: 0, bottom: 0 },
     tabs: new Map(), activeTabId: 1, activeWorkspaceId: 'default',
+    visibleTabViews: new Set(), backgroundTabThrottling: true, currentGamingLevel: 0,
     splitScreen: { enabled: false, secondaryTabId: null },
     shellLayoutReady: true, tabsVisible: true,
     pendingHttpAuthCallbacks: new Map(), clearTimeout,
@@ -92,6 +95,69 @@ function fixture() {
   vm.runInContext(implementations, state, { filename: 'main-layout-handlers.js' });
   return state;
 }
+
+test('native content waits for shell layout and stays hidden behind shell overlays', () => {
+  const state = fixture();
+  state.shellLayoutReady = false;
+  state.resizeViews();
+  assert.equal(state.tabs.get(1).view.visible, false);
+  state.setViewLayout({ top: 0, left: 0 });
+  assert.equal(state.tabs.get(1).view.visible, true);
+  assert.deepEqual(state.tabs.get(1).view.bounds, { x: 48, y: 128, width: 1352, height: 772 });
+  state.setViewVisible(false);
+  state.switchTab(2);
+  assert.equal(state.tabs.get(1).view.visible, false);
+  assert.equal(state.tabs.get(2).view.visible, false);
+});
+
+test('a split pane stays visible and is not repainted while switching its neighboring tab', () => {
+  const state = fixture();
+  const secondary = state.tabs.get(2).view;
+  state.tabs.get(4).workspaceId = 'default';
+  const visibility = [];
+  let repaints = 0;
+  let boundsUpdates = 0;
+  secondary.setVisible = (visible) => { secondary.visible = visible; visibility.push(visible); };
+  secondary.setBounds = (bounds) => { secondary.bounds = bounds; boundsUpdates += 1; };
+  secondary.webContents.invalidate = () => { repaints += 1; };
+
+  state.setSplitScreen({ enabled: true, secondaryTabId: 2 });
+  state.resizeViews();
+  state.switchTab(4);
+  state.setViewLayout({ top: 128, left: 48, right: 0, bottom: 0 });
+  assert.deepEqual(visibility, [true]);
+  assert.equal(repaints, 1);
+  assert.equal(boundsUpdates, 1);
+});
+
+test('late audio events and preference changes tolerate tab contents disappearing during close', () => {
+  const state = fixture();
+  const tab = state.tabs.get(1);
+  const contents = tab.view.webContents;
+  const secondary = state.tabs.get(2).view.webContents;
+  state.tabs.delete(3);
+  state.tabs.delete(4);
+  const audioUpdates = [];
+  state.emitTab = (channel, item) => audioUpdates.push([channel, item.audible]);
+  state.attachTabEvents(tab);
+  contents.emit('audio-state-changed', { audible: true });
+  contents.emit('audio-state-changed', { audible: true });
+  tab.view.webContents = undefined;
+  contents.emit('media-paused');
+  contents.emit('audio-state-changed', { audible: false });
+  assert.deepEqual(audioUpdates, [['tab-audio-state', true]]);
+
+  const throttlingChanges = [];
+  secondary.backgroundThrottling = false;
+  secondary.getBackgroundThrottling = () => secondary.backgroundThrottling;
+  secondary.setBackgroundThrottling = (value) => {
+    secondary.backgroundThrottling = value;
+    throttlingChanges.push(value);
+  };
+  state.applyTabBackgroundThrottling();
+  state.applyTabBackgroundThrottling();
+  assert.deepEqual(throttlingChanges, [true]);
+});
 
 test('fullscreen in either split pane survives repeated native and shell layout updates', () => {
   for (const ownerId of [1, 2]) {
@@ -182,6 +248,7 @@ test('pending authentication hides only its native tab across split and workspac
   state.pendingHttpAuthCallbacks.set('auth-1', { tabId: 1 });
   state.setSplitScreen({ enabled: true, secondaryTabId: 2 });
   assert.equal(state.tabs.get(1).view.visible, false);
+  assert.deepEqual(state.tabs.get(1).view.bounds, { x: 48, y: 128, width: 676, height: 772 });
   assert.equal(state.tabs.get(2).view.visible, true);
   assert.equal(state.sidebarView.visible, true);
   state.switchTab(2);

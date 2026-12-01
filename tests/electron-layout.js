@@ -7,6 +7,61 @@ const os = require('node:os');
 const path = require('node:path');
 const { _electron: electron } = require('playwright-core');
 
+const screenShareFixture = `<!doctype html><title>Incoming screen share fixture</title>
+<style>
+  body { margin: 0; background: black; }
+  video { display: block; width: 100vw; height: 100vh; }
+</style>
+<video autoplay muted playsinline></video>
+<script>
+  window.sentFrames = 0;
+  window.receivedFrames = 0;
+  async function startShare() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 160;
+    canvas.height = 90;
+    const context = canvas.getContext('2d');
+    const capture = canvas.captureStream(12);
+    setInterval(() => {
+      context.fillStyle = '#18d018';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = 'black';
+      context.fillRect(window.sentFrames++ % 140, 0, 20, 12);
+    }, 80);
+    const sender = new RTCPeerConnection();
+    const receiver = new RTCPeerConnection();
+    sender.addTrack(capture.getVideoTracks()[0], capture);
+    receiver.ontrack = ({ streams }) => {
+      const video = document.querySelector('video');
+      video.srcObject = streams[0];
+      const countFrame = () => {
+        window.receivedFrames += 1;
+        video.requestVideoFrameCallback(countFrame);
+      };
+      video.requestVideoFrameCallback(countFrame);
+      video.play().catch(reportError);
+    };
+    async function sendDescription(from, to, description) {
+      await from.setLocalDescription(description);
+      if (from.iceGatheringState !== 'complete') {
+        await new Promise((resolve) => {
+          function checkGathering() {
+            if (from.iceGatheringState !== 'complete') return;
+            from.removeEventListener('icegatheringstatechange', checkGathering);
+            resolve();
+          }
+          from.addEventListener('icegatheringstatechange', checkGathering);
+        });
+      }
+      await to.setRemoteDescription(from.localDescription);
+    }
+    await sendDescription(sender, receiver, await sender.createOffer());
+    await sendDescription(receiver, sender, await receiver.createAnswer());
+  }
+  function reportError(error) { window.shareError = error.message; }
+  startShare().catch(reportError);
+</script>`;
+
 async function poll(read, ready, label) {
   const deadline = Date.now() + 15000;
   let value;
@@ -18,6 +73,50 @@ async function poll(read, ready, label) {
   throw new Error(label + ': ' + JSON.stringify(value));
 }
 
+async function checkIncomingScreenShare(app, shell, url, otherTabId) {
+  const share = await shell.evaluate((targetUrl) => window.electronAPI.newTab(targetUrl), url);
+  const frames = () => app.evaluate(async ({ webContents }, targetUrl) => {
+    const contents = webContents.getAllWebContents().find((item) => item.getURL() === targetUrl);
+    if (!contents || contents.isLoadingMainFrame()) return { sent: 0, received: 0 };
+    const status = await contents.executeJavaScript('({ sent: window.sentFrames, received: window.receivedFrames, error: window.shareError })');
+    if (status.error) throw new Error(status.error);
+    return status;
+  }, url);
+  await poll(frames, ({ received }) => received >= 3, 'The incoming WebRTC video should produce frames');
+
+  await app.evaluate(({ BrowserWindow }, targetUrl) => {
+    const view = BrowserWindow.getAllWindows()[0].contentView.children.find((child) => child.webContents?.getURL() === targetUrl);
+    const setVisible = view.setVisible.bind(view);
+    view.visibilityChanges = [];
+    view.setVisible = (visible) => {
+      if (view.getVisible() !== visible) view.visibilityChanges.push(visible);
+      setVisible(visible);
+    };
+  }, url);
+  // A toolbar layout update must leave the active video surface visible.
+  await shell.evaluate(() => window.electronAPI.setViewLayout({ top: 128, left: 48, right: 24, bottom: 0 }));
+  await shell.evaluate((id) => window.electronAPI.switchTab(id), otherTabId);
+  const hiddenFrames = await frames();
+  await poll(frames, ({ sent }) => sent >= hiddenFrames.sent + 2, 'The sharing source should keep producing frames while the tab is hidden');
+  await shell.evaluate((id) => window.electronAPI.switchTab(id), share.id);
+  const resumedAt = await frames();
+  await poll(frames, ({ received }) => received >= resumedAt.received + 3,
+    'The incoming WebRTC video should resume after switching back');
+
+  const result = await app.evaluate(async ({ BrowserWindow }, targetUrl) => {
+    const view = BrowserWindow.getAllWindows()[0].contentView.children.find((child) => child.webContents?.getURL() === targetUrl);
+    const { width, height } = view.getBounds();
+    const screenshot = await view.webContents.capturePage({ x: Math.floor(width / 2), y: Math.floor(height / 2), width: 4, height: 4 });
+    return { visibilityChanges: view.visibilityChanges, pixel: Array.from(screenshot.toBitmap().subarray(0, 4)) };
+  }, url);
+  assert.deepEqual(result.visibilityChanges, [false, true], 'Only the tab switch should hide and reveal the WebRTC view');
+  const [firstColor, green, thirdColor] = result.pixel;
+  assert.ok(green > 140 && firstColor < 90 && thirdColor < 90,
+    'The returned native view should paint the green incoming video: ' + JSON.stringify(result.pixel));
+  await shell.evaluate((id) => window.electronAPI.closeTab(id), share.id);
+  await shell.evaluate((id) => window.electronAPI.switchTab(id), otherTabId);
+}
+
 async function main() {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'invictatill-layout-'));
   const passwordsCsv = path.join(profile, 'import-test.csv');
@@ -26,7 +125,8 @@ async function main() {
   fs.writeFileSync(localHtml, '<!doctype html><title>Local path fixture</title><main>Local path fixture</main>');
   const server = http.createServer((request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/html' });
-    response.end('<!doctype html><title>Layout fixture</title><main>Fullscreen layout fixture</main>');
+    response.end(request.url === '/screen-share' ? screenShareFixture
+      : '<!doctype html><title>Layout fixture</title><main>Fullscreen layout fixture</main>');
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const baseUrl = 'http://127.0.0.1:' + server.address().port;
@@ -101,12 +201,17 @@ async function main() {
 
     const secondTab = shell.locator('[role="tab"][data-tab-id="' + second.id + '"]');
     await secondTab.focus();
+    const secondTabNode = await secondTab.elementHandle();
     await shell.evaluate(() => refreshBrowserState());
     assert.equal(await shell.evaluate(() => document.activeElement.dataset.tabId), String(second.id));
+    assert.ok(await secondTab.evaluate((element, previous) => element === previous, secondTabNode));
+    await secondTabNode.dispose();
 
     const nativeThrottling = (url) => app.evaluate(({ webContents }, targetUrl) =>
       webContents.getAllWebContents().find((item) => item.getURL() === targetUrl)?.backgroundThrottling, url);
     const toggleThrottling = () => shell.locator('label[for="setting-background-throttling"]').click();
+    assert.equal(await nativeThrottling(baseUrl + '/first'), true, 'Chromium should manage scheduling for the active page');
+    assert.equal(await nativeThrottling(baseUrl + '/second'), true, 'Chromium should manage scheduling for background pages');
     await shell.locator('#btn-menu').click();
     await shell.locator('#menu-settings').click();
     await toggleThrottling();
@@ -119,10 +224,14 @@ async function main() {
     await toggleThrottling();
     await poll(() => nativeThrottling(baseUrl + '/second'), (enabled) => enabled === true,
       'Turning throttling on should update existing native tabs');
+    assert.equal(await nativeThrottling(baseUrl + '/third'), true, 'The active page should also use the enabled preference');
     await shell.evaluate((id) => window.electronAPI.closeTab(id), thirdTab.id);
     await shell.evaluate((id) => window.electronAPI.switchTab(id), first.id);
     await shell.locator('#btn-close-drawer').click();
     process.stdout.write('✓ Tabs retain keyboard focus across refresh and existing and new tabs honor the throttling preference\n');
+
+    await checkIncomingScreenShare(app, shell, baseUrl + '/screen-share', first.id);
+    process.stdout.write('✓ Incoming WebRTC video resumes painting after switching tabs\n');
 
     await shell.locator('#btn-menu').click();
     await shell.locator('#menu-settings').click();

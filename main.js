@@ -102,9 +102,6 @@ const MAX_URL_LENGTH = 8192;
 const MAX_DATA_URL_LENGTH = 64 * 1024 * 1024;
 const MAX_PAGE_CONTEXT = 50000;
 
-function backgroundTabThrottlingEnabled() {
-  return !store || store.get('backgroundTabThrottling', true) !== false;
-}
 const SCREEN_SHARE_REQUEST_TIMEOUT_MS = 120000;
 
 let mainWindow = null;
@@ -133,12 +130,14 @@ let tabsVisible = false;
 let shellLayoutReady = false;
 let viewLayout = { ...DEFAULT_VIEW_LAYOUT };
 let splitScreen = { enabled: false, secondaryTabId: null };
+let backgroundTabThrottling = true;
 let sessionSaveTimer = null;
 let historySaveTimer = null;
 let downloadsSaveTimer = null;
 let privateLaunchPending = false;
 
 const tabs = new Map();
+const visibleTabViews = new Set();
 const closedTabs = [];
 const liveDownloads = new Map();
 const configuredDownloadSessions = new WeakSet();
@@ -877,8 +876,11 @@ function refreshHistoryTitle(tab) {
   if (!tab || !tab.url) return;
   for (let index = historyRecords.length - 1; index >= 0; index -= 1) {
     if (historyRecords[index].url === tab.url) {
-      historyRecords[index].title = tab.title || tab.url;
-      scheduleHistorySave();
+      const title = tab.title || tab.url;
+      if (historyRecords[index].title !== title) {
+        historyRecords[index].title = title;
+        scheduleHistorySave();
+      }
       return;
     }
   }
@@ -956,9 +958,19 @@ function loadTabContents(tab, url) {
 
 function safeViewSetVisible(view, visible) {
   try {
-    view.setVisible(Boolean(visible));
+    view.setVisible(visible);
+    return true;
   } catch (error) {
     // The view may already be detached during shutdown.
+    return false;
+  }
+}
+
+function setViewBounds(view, bounds) {
+  const current = view.getBounds();
+  if (current.x !== bounds.x || current.y !== bounds.y ||
+      current.width !== bounds.width || current.height !== bounds.height) {
+    view.setBounds(bounds);
   }
 }
 
@@ -1020,14 +1032,14 @@ function splitSecondaryTab(primary) {
     : null;
 }
 
-function resizeTabViewToCurrentLayout(tab) {
+function resizeTabViewToCurrentLayout(tab, layoutBounds) {
   if (!tab || !tab.view || !mainWindow || mainWindow.isDestroyed()) return;
   if (tab.isHtmlFullscreen) {
     const [fullWidth, fullHeight] = mainWindow.getContentSize();
-    tab.view.setBounds({ x: 0, y: 0, width: Math.max(1, fullWidth), height: Math.max(1, fullHeight) });
+    setViewBounds(tab.view, { x: 0, y: 0, width: Math.max(1, fullWidth), height: Math.max(1, fullHeight) });
     return;
   }
-  const bounds = viewBoundsForLayout(viewLayout);
+  const bounds = layoutBounds || viewBoundsForLayout(viewLayout);
   if (!bounds) return;
   viewLayout = bounds.layout;
   const { x, y, width, height } = bounds;
@@ -1037,13 +1049,13 @@ function resizeTabViewToCurrentLayout(tab) {
     const leftWidth = Math.max(1, Math.floor(width / 2));
     const rightWidth = Math.max(1, width - leftWidth);
     if (tab.id === primary.id) {
-      tab.view.setBounds({ x, y, width: leftWidth, height });
+      setViewBounds(tab.view, { x, y, width: leftWidth, height });
     } else {
-      tab.view.setBounds({ x: x + leftWidth, y, width: rightWidth, height });
+      setViewBounds(tab.view, { x: x + leftWidth, y, width: rightWidth, height });
     }
     return;
   }
-  tab.view.setBounds({ x, y, width, height });
+  setViewBounds(tab.view, { x, y, width, height });
 }
 
 function minimumViewLayout() {
@@ -1105,7 +1117,7 @@ function prepareRemoteContentView(view, layout) {
   safeViewSetVisible(view, false);
   const bounds = viewBoundsForLayout(layout || viewLayout);
   if (!bounds) return;
-  view.setBounds({
+  setViewBounds(view, {
     x: bounds.x,
     y: bounds.y,
     width: bounds.width,
@@ -1123,30 +1135,33 @@ function resizeViews() {
   const fullscreenTab = [primary, secondary].find((tab) =>
     tab && tab.isHtmlFullscreen && !hasPendingHttpAuthForTab(tab));
 
-  for (const tab of tabs.values()) {
-    safeViewSetVisible(tab.view, false);
+  let layoutTabs = [];
+  if (shellLayoutReady && tabsVisible && primary &&
+      (primary.workspaceId || 'default') === activeWorkspaceId) {
+    layoutTabs = fullscreenTab ? [fullscreenTab] : [primary, secondary].filter(Boolean);
+  }
+  const shownTabs = layoutTabs.filter((tab) => tab === fullscreenTab ||
+    (!hasPendingHttpAuthForTab(tab) && (tab.pageOwned || tab.url !== 'about:blank')));
+
+  for (const view of visibleTabViews) {
+    if (!shownTabs.some((tab) => tab.view === view)) {
+      safeViewSetVisible(view, false);
+      visibleTabViews.delete(view);
+    }
   }
   resizeSidebarView(!fullscreenTab && !mainWindow.isFullScreen());
 
-  if (!shellLayoutReady || !tabsVisible || !primary) return;
-  if ((primary.workspaceId || 'default') !== activeWorkspaceId) return;
-
-  if (fullscreenTab) {
-    resizeTabViewToCurrentLayout(fullscreenTab);
-    safeViewSetVisible(fullscreenTab.view, true);
-    return;
-  }
-
-  const primaryCanShow = !hasPendingHttpAuthForTab(primary) &&
-    (primary.pageOwned || primary.url !== 'about:blank');
-  const secondaryCanShow = secondary && !hasPendingHttpAuthForTab(secondary) &&
-    (secondary.pageOwned || secondary.url !== 'about:blank');
-
-  resizeTabViewToCurrentLayout(primary);
-  safeViewSetVisible(primary.view, primaryCanShow);
-  if (secondary) {
-    resizeTabViewToCurrentLayout(secondary);
-    safeViewSetVisible(secondary.view, Boolean(secondaryCanShow));
+  for (const tab of layoutTabs) {
+    const view = tab.view;
+    const contents = view.webContents;
+    if (!contents || contents.isDestroyed()) continue;
+    resizeTabViewToCurrentLayout(tab, bounds);
+    if (shownTabs.includes(tab) && !visibleTabViews.has(view) && safeViewSetVisible(view, true)) {
+      visibleTabViews.add(view);
+      // A revealed video surface may need a fresh compositor paint before its
+      // next frame arrives, especially when the shared screen is static.
+      if (!contents.isDestroyed()) contents.invalidate();
+    }
   }
 }
 
@@ -1896,11 +1911,12 @@ function resizeSidebarView(allowVisible) {
   const height = Math.max(1, Math.min(Math.round(sidebarPanelBounds.height), content.height - y));
   if (surface.panel.id === 'whatsapp') {
     const zoomFactor = Math.max(WHATSAPP_MIN_ZOOM, Math.min(1, width / WHATSAPP_BASE_WIDTH));
-    surface.view.webContents.setZoomFactor(zoomFactor);
+    if (Math.abs(surface.view.webContents.getZoomFactor() - zoomFactor) > 0.0001) {
+      surface.view.webContents.setZoomFactor(zoomFactor);
+    }
   }
-  surface.view.setBounds({ x, y, width, height });
-  if (show) {
-    safeViewSetVisible(surface.view, true);
+  setViewBounds(surface.view, { x, y, width, height });
+  if (show && shownSidebarSurface !== surface && safeViewSetVisible(surface.view, true)) {
     shownSidebarSurface = surface;
   }
 }
@@ -2214,12 +2230,16 @@ function attachTabEvents(tab) {
     tab.readingModeDocument = (tab.readingModeDocument || 0) + 1;
     onNavigate(event, url);
   });
-  contents.on('did-navigate-in-page', onNavigate);
+  contents.on('did-navigate-in-page', (event, url, isMainFrame) => {
+    if (isMainFrame) onNavigate(event, url);
+  });
 
   contents.on('page-title-updated', (event, title) => {
-    tab.title = typeof title === 'string' && title.trim()
+    const nextTitle = typeof title === 'string' && title.trim()
       ? title.trim().slice(0, 500)
       : 'New Tab';
+    if (tab.title === nextTitle) return;
+    tab.title = nextTitle;
     refreshHistoryTitle(tab);
     emitTab('tab-update', tab);
   });
@@ -2228,11 +2248,13 @@ function attachTabEvents(tab) {
     const favicon = Array.isArray(favicons)
       ? favicons.find((value) => typeof value === 'string' && value.length <= MAX_URL_LENGTH)
       : '';
+    if (tab.favicon === (favicon || '')) return;
     tab.favicon = favicon || '';
     emitTab('tab-update', tab);
   });
 
   const updateAudio = (audible) => {
+    if (tabs.get(tab.id) !== tab || tab.view.webContents !== contents || contents.isDestroyed()) return;
     if (typeof audible !== 'boolean') {
       try {
         audible = Boolean(contents.isCurrentlyAudible && contents.isCurrentlyAudible());
@@ -2240,12 +2262,9 @@ function attachTabEvents(tab) {
         audible = false;
       }
     }
-    const changed = tab.audible !== audible;
+    if (tab.audible === audible) return;
     tab.audible = audible;
     emitTab('tab-audio-state', tab);
-    if (changed && typeof applyTabBackgroundThrottling === 'function') {
-      applyTabBackgroundThrottling();
-    }
   };
 
   contents.on('media-started-playing', () => updateAudio(true));
@@ -2275,7 +2294,6 @@ function attachTabEvents(tab) {
     console.warn(`[Renderer crash] Tab ${tab.id} (${tab.url}) render-process-gone: ${reason} (exitCode: ${exitCode})`);
     tab.crashed = true;
     tab.isLoading = false;
-    emitTab('tab-update', tab);
     sendToShell('tab-update', {
       ...publicTab(tab),
       crashReason: reason,
@@ -2317,7 +2335,7 @@ function createTab(url, options) {
   const targetWorkspaceId = settings.workspaceId || activeWorkspaceId || 'default';
   const targetSession = getWorkspaceSession(targetWorkspaceId);
   const windowOpenOptions = settings.windowOpenOptions;
-  const backgroundThrottling = currentGamingLevel === 0 && backgroundTabThrottlingEnabled();
+  const throttleBackground = currentGamingLevel === 0 && backgroundTabThrottling;
 
   const view = new WebContentsView({
     ...(windowOpenOptions && windowOpenOptions.webContents
@@ -2338,11 +2356,12 @@ function createTab(url, options) {
       plugins: true,
       experimentalFeatures: false,
       spellcheck: true,
-      backgroundThrottling,
+      backgroundThrottling: throttleBackground,
     },
   });
-  if (windowOpenOptions && windowOpenOptions.webContents) {
-    view.webContents.setBackgroundThrottling(backgroundThrottling);
+  if (windowOpenOptions && windowOpenOptions.webContents &&
+      view.webContents.getBackgroundThrottling() !== throttleBackground) {
+    view.webContents.setBackgroundThrottling(throttleBackground);
   }
   const restored = isPlainObject(settings.restored) ? settings.restored : {};
   // Fix Bug 2: apply saved domain zoom immediately when creating a new tab so
@@ -2420,6 +2439,7 @@ function createTab(url, options) {
 
 function destroyTabView(tab) {
   if (!tab || !tab.view) return;
+  visibleTabViews.delete(tab.view);
   safeViewSetVisible(tab.view, false);
   try {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -2429,8 +2449,9 @@ function destroyTabView(tab) {
     // The view may already have been detached.
   }
   try {
-    if (!tab.view.webContents.isDestroyed()) {
-      tab.view.webContents.close();
+    const contents = tab.view.webContents;
+    if (contents && !contents.isDestroyed()) {
+      contents.close();
     }
   } catch (error) {
     // Ignore shutdown races.
@@ -2514,9 +2535,6 @@ function switchTab(id) {
   }
   if (tab.view && tab.view.webContents && !tab.view.webContents.isDestroyed()) {
     tab.view.webContents.setZoomFactor(Number.isFinite(tab.zoom) ? tab.zoom : 1.0);
-  }
-  if (typeof applyTabBackgroundThrottling === 'function') {
-    applyTabBackgroundThrottling();
   }
   resizeViews();
   emitTab('tab-switched', tab);
@@ -4386,12 +4404,13 @@ function filterActivityRecords(timeframe) {
 }
 
 function applyTabBackgroundThrottling() {
-  const enabled = currentGamingLevel === 0 && backgroundTabThrottlingEnabled();
+  // Chromium handles visibility and media activity. Disabling throttling for
+  // any one tab also keeps frames drawing for the whole host window.
+  const enabled = currentGamingLevel === 0 && backgroundTabThrottling;
   for (const tab of tabs.values()) {
     const contents = tab.view.webContents;
-    if (!contents.isDestroyed()) {
-      const shouldThrottle = enabled && tab.id !== activeTabId && !tab.audible;
-      contents.setBackgroundThrottling(shouldThrottle);
+    if (contents && !contents.isDestroyed() && contents.getBackgroundThrottling() !== enabled) {
+      contents.setBackgroundThrottling(enabled);
     }
   }
 }
@@ -5030,15 +5049,18 @@ function registerIpcHandlers() {
     return {
       totalMB,
       processes: metrics.length,
-      backgroundTabThrottling: backgroundTabThrottlingEnabled(),
+      backgroundTabThrottling,
       freeSystemMB: Math.round(os.freemem() / (1024 * 1024)),
     };
   });
 
   registerHandler('set-background-tab-throttling', (event, enabled) => {
     if (typeof enabled !== 'boolean') throw new TypeError('Background tab throttling setting must be a boolean');
-    store.set('backgroundTabThrottling', enabled);
-    applyTabBackgroundThrottling();
+    if (backgroundTabThrottling !== enabled) {
+      store.set('backgroundTabThrottling', enabled);
+      backgroundTabThrottling = enabled;
+      applyTabBackgroundThrottling();
+    }
     return enabled;
   });
 
@@ -5399,6 +5421,7 @@ function createMainWindow() {
   });
   mainWindow.on('closed', () => {
     mainWindow = null;
+    visibleTabViews.clear();
     activeSidebarPanel = null;
     selectedSidebarSurface = null;
     shownSidebarSurface = null;
@@ -5420,6 +5443,7 @@ if (hasInstanceLock && !privateInstance) {
 app.whenReady().then(() => {
   if (!hasInstanceLock) return;
   store = new Store({ name: 'invictatill-data' });
+  backgroundTabThrottling = store.get('backgroundTabThrottling', true) !== false;
   browserSession = session.fromPartition(REMOTE_PARTITION, {
     cache: true,
   });

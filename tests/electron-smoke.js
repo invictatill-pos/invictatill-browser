@@ -870,7 +870,7 @@ async function main() {
     const sidebarPanel = window.locator('#sidebar-panel');
     const readSidebarPanel = (id) => window.evaluate((panelId) => window.electronAPI.getSidebarPanelState(panelId), id);
     const waitForSidebarPage = (id, url) => poll(() => readSidebarPanel(id), (panelState) =>
-      panelState.visible && panelState.status === 'ready' && panelState.url === url);
+      panelState?.visible && panelState.status === 'ready' && panelState.url === url);
     const closeSidebar = async (id) => {
       await window.locator('#btn-close-sidebar').click();
       await sidebarPanel.waitFor({ state: 'hidden' });

@@ -17,6 +17,7 @@ const files = [
   path.join('scripts', 'after-pack.js'),
   path.join('scripts', 'verify-update-feed.js'),
   path.join('tests', 'security.test.js'),
+  path.join('tests', 'remote-preload.test.js'),
   path.join('tests', 'credential-origin.test.js'),
   path.join('tests', 'extension-security.test.js'),
   path.join('tests', 'page-shortcuts.test.js'),

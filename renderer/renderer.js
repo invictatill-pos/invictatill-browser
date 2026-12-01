@@ -493,6 +493,7 @@ function displayHostForTab(tab) {
   const crashed = Boolean(tab && (tab.crashed || tab.status === 'crashed' || tab.discardedReason === 'crashed'));
   const showNewTab = !tab || (isNewTabUrl(tab.url) && !tab.pageOwned);
   setHidden(els.newTabPage, !showNewTab);
+  if (showNewTab) scheduleHistoryRefresh();
   setHidden(els.pageError, !crashed);
   if (crashed) {
     els.pageErrorTitle.textContent = 'This tab stopped responding';
@@ -907,20 +908,20 @@ async function refreshBrowserState() {
 function upsertTab(rawTab) {
   if (!rawTab || rawTab.id === undefined || rawTab.id === null) return;
   const tab = normalizeTab(rawTab);
-  
   if (tab.workspaceId !== (state.activeWorkspaceId || 'default')) {
     return;
   }
 
   const index = state.tabs.findIndex(function (item) { return sameId(item.id, tab.id); });
-  if (index >= 0) state.tabs[index] = Object.assign({}, state.tabs[index], tab);
+  const previous = state.tabs[index];
+  if (previous) state.tabs[index] = tab;
   else state.tabs.push(tab);
   if (rawTab.active) state.activeTabId = rawTab.id;
-  if ((rawTab.active || sameId(rawTab.id, state.activeTabId)) && Number.isFinite(Number(tab.zoom))) {
-    state.zoomFactor = Number(tab.zoom);
+  if (sameId(rawTab.id, state.activeTabId) && Number.isFinite(tab.zoom)) {
+    state.zoomFactor = tab.zoom;
   }
-  renderTabs();
-  renderBrowserControls();
+  const controlsChanged = sameId(tab.id, state.activeTabId) || !previous || isNewTabUrl(previous.url) !== isNewTabUrl(tab.url);
+  return { tab, controlsChanged };
 }
 
 function formatTabTitle(tab) {
@@ -938,12 +939,6 @@ function formatTabTitle(tab) {
   return 'New Tab';
 }
 
-function tabButtonLabel(tab) {
-  let label = tab.muted ? 'Unmute ' : 'Mute ';
-  label += formatTabTitle(tab);
-  return label;
-}
-
 function focusAdjacentTab(currentId, direction) {
   if (!state.tabs.length) return;
   const index = state.tabs.findIndex(function (tab) { return sameId(tab.id, currentId); });
@@ -952,176 +947,239 @@ function focusAdjacentTab(currentId, direction) {
   if (target) target.focus();
 }
 
-function renderTabs() {
-  if (!els.tabsContainer) return;
-  const focusedControl = document.activeElement;
-  const focused = focusedControl?.closest('.tab-item');
-  const focusId = focused && focused.dataset.tabId;
-  clearNode(els.tabsContainer);
-  let selectedItem;
-  let focusTarget;
-  state.tabs.forEach(function (tab) {
-    const selected = sameId(tab.id, state.activeTabId);
-    const item = createElement('div', 'tab-item');
-    item.dataset.tabId = idKey(tab.id);
-    item.setAttribute('role', 'presentation');
+function createTabRow(id) {
+  const key = idKey(id);
+  const item = createElement('div', 'tab-item');
+  item.dataset.tabId = key;
+  item.setAttribute('role', 'presentation');
+
+  const selectButton = createElement('button', 'tab-select');
+  selectButton.type = 'button';
+  selectButton.dataset.tabId = key;
+  selectButton.id = 'browser-tab-' + key.replace(/[^a-zA-Z0-9_-]/g, '-');
+  selectButton.setAttribute('role', 'tab');
+  selectButton.setAttribute('aria-controls', 'browser-stage');
+
+  const workspaceDot = createElement('span', 'tab-ws-dot');
+  const faviconWrap = createElement('span', 'tab-favicon-wrap');
+  const pin = createElement('span', 'tab-pin-indicator', '•');
+  pin.setAttribute('aria-hidden', 'true');
+  const title = createElement('span', 'tab-title');
+  selectButton.append(workspaceDot, faviconWrap, pin, title);
+
+  const audioButton = createElement('button', 'tab-state-button');
+  audioButton.type = 'button';
+  const closeButton = createElement('button', 'tab-close-button', '✕');
+  closeButton.type = 'button';
+  closeButton.title = 'Close tab';
+  item.append(selectButton, audioButton, closeButton);
+  const row = { item, selectButton, workspaceDot, faviconWrap, pin, title, audioButton, closeButton };
+
+  audioButton.addEventListener('click', function (event) {
+    event.stopPropagation();
+    toggleMute(id, !row.tab.muted);
+  });
+  closeButton.addEventListener('click', function (event) {
+    event.stopPropagation();
+    closeTab(id);
+  });
+
+  item.draggable = true;
+  item.addEventListener('dragstart', function (event) {
+    event.dataTransfer.setData('text/plain', key);
+    event.dataTransfer.effectAllowed = 'move';
+    item.classList.add('dragging');
+  });
+  item.addEventListener('dragend', function () {
+    item.classList.remove('dragging');
+  });
+  item.addEventListener('dragover', function (event) {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+  });
+  item.addEventListener('drop', async function (event) {
+    event.preventDefault();
+    const draggedId = event.dataTransfer.getData('text/plain');
+    if (!draggedId || sameId(draggedId, id)) return;
+    const ids = state.tabs.map(function (tab) { return tab.id; });
+    const fromIdx = ids.findIndex(function (candidate) { return sameId(candidate, draggedId); });
+    const toIdx = ids.findIndex(function (candidate) { return sameId(candidate, id); });
+    if (fromIdx >= 0 && toIdx >= 0) {
+      const [movedId] = ids.splice(fromIdx, 1);
+      ids.splice(toIdx, 0, movedId);
+      try {
+        if (typeof api.reorderTabs === 'function') {
+          const res = await api.reorderTabs(ids);
+          applyBrowserState(res);
+        }
+      } catch (err) {
+        notify('Could not reorder tabs', 'error');
+      }
+    }
+  });
+  selectButton.addEventListener('click', function () { switchTab(id); });
+  selectButton.addEventListener('auxclick', function (event) {
+    if (event.button === 1) {
+      event.preventDefault();
+      closeTab(id);
+    }
+  });
+  selectButton.addEventListener('dblclick', function () { duplicateTab(id); });
+  selectButton.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      switchTab(id);
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      focusAdjacentTab(id, -1);
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      focusAdjacentTab(id, 1);
+    } else if (event.key === 'Delete') {
+      event.preventDefault();
+      closeTab(id);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      els.tabsContainer.firstElementChild?.querySelector('[role="tab"]')?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      els.tabsContainer.lastElementChild?.querySelector('[role="tab"]')?.focus();
+    }
+  });
+  return row;
+}
+
+function updateTabRow(row, tab, selected) {
+  const previous = row.tab;
+  const { item, selectButton, workspaceDot, faviconWrap, pin, title, audioButton, closeButton } = row;
+  row.tab = tab;
+  if (row.selected !== selected) {
+    row.selected = selected;
     item.classList.toggle('active', selected);
-    item.classList.toggle('pinned', tab.pinned);
-    if (tab.loading) item.classList.add('loading');
-    if (tab.crashed) item.classList.add('crashed');
-
-    const selectButton = createElement('button', 'tab-select');
-    selectButton.type = 'button';
-    selectButton.dataset.tabId = idKey(tab.id);
-    selectButton.id = 'browser-tab-' + idKey(tab.id).replace(/[^a-zA-Z0-9_-]/g, '-');
-    selectButton.setAttribute('role', 'tab');
-    selectButton.setAttribute('aria-selected', selected ? 'true' : 'false');
-    selectButton.setAttribute('aria-controls', 'browser-stage');
-    selectButton.setAttribute('title', tab.title);
+    selectButton.setAttribute('aria-selected', String(selected));
     selectButton.tabIndex = selected ? 0 : -1;
+  }
+  if (previous === tab) return;
 
-    const faviconWrap = createElement('span', 'tab-favicon-wrap');
+  if (previous?.pinned !== tab.pinned) {
+    item.classList.toggle('pinned', tab.pinned);
+    setHidden(pin, !tab.pinned);
+  }
+  if (previous?.loading !== tab.loading) item.classList.toggle('loading', tab.loading);
+  if (previous?.crashed !== tab.crashed) item.classList.toggle('crashed', tab.crashed);
+  if (previous?.workspaceColor !== tab.workspaceColor) {
+    workspaceDot.dataset.color = String(tab.workspaceColor).toLowerCase();
+  }
+  if (previous?.workspaceName !== tab.workspaceName) workspaceDot.title = 'Workspace: ' + tab.workspaceName;
+
+  if (previous?.favicon !== tab.favicon) {
+    clearNode(faviconWrap);
     if (isSafeFavicon(tab.favicon)) {
       const favicon = createElement('img', 'tab-favicon');
-      favicon.src = String(tab.favicon);
       favicon.alt = '';
       favicon.referrerPolicy = 'no-referrer';
       favicon.addEventListener('error', function () {
-        favicon.remove();
-        if (!faviconWrap.querySelector('.tab-fallback-icon')) {
-          faviconWrap.appendChild(createElement('span', 'tab-fallback-icon', tab.crashed ? '!' : '◌'));
+        if (favicon.parentNode === faviconWrap) {
+          favicon.replaceWith(createElement('span', 'tab-fallback-icon', row.tab.crashed ? '!' : '◌'));
         }
       });
+      favicon.src = String(tab.favicon);
       faviconWrap.appendChild(favicon);
     } else {
       faviconWrap.appendChild(createElement('span', 'tab-fallback-icon', tab.crashed ? '!' : '◌'));
     }
+  } else if (previous?.crashed !== tab.crashed) {
+    const fallback = faviconWrap.querySelector('.tab-fallback-icon');
+    if (fallback) fallback.textContent = tab.crashed ? '!' : '◌';
+  }
 
-    const displayTitle = formatTabTitle(tab);
-    const title = createElement('span', 'tab-title', displayTitle);
-    selectButton.setAttribute('title', displayTitle);
-    const audioButton = createElement('button', 'tab-state-button', tab.muted ? '🔇' : '🔊');
-    audioButton.type = 'button';
-    audioButton.classList.toggle('audible', tab.audible);
-    audioButton.classList.toggle('muted', tab.muted);
-    audioButton.setAttribute('aria-label', tabButtonLabel(tab));
-    audioButton.setAttribute('aria-pressed', tab.muted ? 'true' : 'false');
-    audioButton.title = tabButtonLabel(tab);
-    audioButton.addEventListener('click', function (event) {
-      event.stopPropagation();
-      toggleMute(tab.id, !tab.muted);
-    });
-
-    const closeButton = createElement('button', 'tab-close-button', '✕');
-    closeButton.type = 'button';
+  const displayTitle = formatTabTitle(tab);
+  if (title.textContent !== displayTitle) {
+    title.textContent = displayTitle;
+    selectButton.title = displayTitle;
     closeButton.setAttribute('aria-label', 'Close ' + displayTitle);
-    closeButton.title = 'Close tab';
-    closeButton.addEventListener('click', function (event) {
-      event.stopPropagation();
-      closeTab(tab.id);
-    });
+  }
+  if (previous?.audible !== tab.audible) audioButton.classList.toggle('audible', tab.audible);
+  if (previous?.muted !== tab.muted) {
+    audioButton.classList.toggle('muted', tab.muted);
+    audioButton.textContent = tab.muted ? '🔇' : '🔊';
+    audioButton.setAttribute('aria-pressed', String(tab.muted));
+  }
+  const audioLabel = (tab.muted ? 'Unmute ' : 'Mute ') + displayTitle;
+  if (audioButton.title !== audioLabel) {
+    audioButton.title = audioLabel;
+    audioButton.setAttribute('aria-label', audioLabel);
+  }
+}
 
-    if (tab.workspaceColor) {
-      const wsDot = createElement('span', 'tab-ws-dot');
-      wsDot.dataset.color = String(tab.workspaceColor).toLowerCase();
-      wsDot.title = 'Workspace: ' + (tab.workspaceName || 'Default');
-      selectButton.prepend(wsDot);
-    }
-    if (tab.pinned) {
-      const pin = createElement('span', 'tab-pin-indicator', '•');
-      pin.setAttribute('aria-hidden', 'true');
-      selectButton.append(faviconWrap, pin, title);
-    } else {
-      selectButton.append(faviconWrap, title);
-    }
-    item.append(selectButton, audioButton, closeButton);
-    if (sameId(tab.id, focusId)) {
-      if (focusedControl.matches('.tab-close-button')) focusTarget = closeButton;
-      else if (focusedControl.matches('.tab-state-button') && (tab.audible || tab.muted)) focusTarget = audioButton;
-      else focusTarget = selectButton;
-    }
+const tabRows = new Map();
+let renderedActiveTab = null;
+let tabScrollFrame = 0;
 
-    item.draggable = true;
-    item.addEventListener('dragstart', function (event) {
-      event.dataTransfer.setData('text/plain', String(tab.id));
-      event.dataTransfer.effectAllowed = 'move';
-      item.classList.add('dragging');
-    });
-    item.addEventListener('dragend', function () {
-      item.classList.remove('dragging');
-    });
-    item.addEventListener('dragover', function (event) {
-      event.preventDefault();
-      event.dataTransfer.dropEffect = 'move';
-    });
-    item.addEventListener('drop', async function (event) {
-      event.preventDefault();
-      const draggedId = event.dataTransfer.getData('text/plain');
-      if (!draggedId || sameId(draggedId, tab.id)) return;
-      const ids = state.tabs.map(function (t) { return t.id; });
-      const fromIdx = ids.findIndex(function (id) { return sameId(id, draggedId); });
-      const toIdx = ids.findIndex(function (id) { return sameId(id, tab.id); });
-      if (fromIdx >= 0 && toIdx >= 0) {
-        ids.splice(fromIdx, 1);
-        ids.splice(toIdx, 0, draggedId);
-        try {
-          if (typeof api.reorderTabs === 'function') {
-            const res = await api.reorderTabs(ids);
-            applyBrowserState(res);
-          }
-        } catch (err) {
-          notify('Could not reorder tabs', 'error');
-        }
-      }
-    });
-    selectButton.addEventListener('click', function () { switchTab(tab.id); });
-    selectButton.addEventListener('auxclick', function (event) {
-      if (event.button === 1) {
-        event.preventDefault();
-        closeTab(tab.id);
-      }
-    });
-    selectButton.addEventListener('dblclick', function () {
-      duplicateTab(tab.id);
-    });
-    selectButton.addEventListener('keydown', function (event) {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        switchTab(tab.id);
-      } else if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        focusAdjacentTab(tab.id, -1);
-      } else if (event.key === 'ArrowRight') {
-        event.preventDefault();
-        focusAdjacentTab(tab.id, 1);
-      } else if (event.key === 'Delete') {
-        event.preventDefault();
-        closeTab(tab.id);
-      } else if (event.key === 'Home') {
-        event.preventDefault();
-        const first = els.tabsContainer.querySelector('[role="tab"]');
-        if (first) first.focus();
-      } else if (event.key === 'End') {
-        event.preventDefault();
-        const allTabs = els.tabsContainer.querySelectorAll('[role="tab"]');
-        if (allTabs.length) allTabs[allTabs.length - 1].focus();
-      }
-    });
-    els.tabsContainer.appendChild(item);
-    if (selected) selectedItem = item;
-  });
+function renderTabs() {
+  const container = els.tabsContainer;
+  if (!container) return;
+  const focusedControl = document.activeElement;
+  const focusId = focusedControl?.closest('.tab-item')?.dataset.tabId;
+  const activeId = idKey(state.activeTabId);
+  const ids = new Set(state.tabs.map(function (tab) { return idKey(tab.id); }));
+  let orderChanged = false;
+  for (const [id, row] of tabRows) {
+    if (!ids.has(id)) {
+      row.item.remove();
+      tabRows.delete(id);
+      orderChanged = true;
+    }
+  }
+
+  let nextItem = container.firstElementChild;
+  for (const tab of state.tabs) {
+    const id = idKey(tab.id);
+    let row = tabRows.get(id);
+    if (!row) {
+      row = createTabRow(tab.id);
+      tabRows.set(id, row);
+    }
+    updateTabRow(row, tab, id === activeId);
+    if (row.item !== nextItem) {
+      container.insertBefore(row.item, nextItem);
+      orderChanged = true;
+    }
+    nextItem = row.item.nextElementSibling;
+  }
+
+  const selected = tabRows.get(activeId);
   if (focusId) {
-    const target = focusTarget || selectedItem?.querySelector('[role="tab"]');
-    if (target) target.focus();
-  } else if (selectedItem) {
-    window.requestAnimationFrame(function () {
-      selectedItem.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const row = tabRows.get(focusId);
+    let target = row?.selectButton || selected?.selectButton;
+    if (row && focusedControl === row.closeButton) target = row.closeButton;
+    if (row && focusedControl === row.audioButton && (row.tab.audible || row.tab.muted)) target = row.audioButton;
+    if (target && target !== document.activeElement) target.focus();
+  } else if (selected && (renderedActiveTab !== selected || orderChanged) && !tabScrollFrame) {
+    tabScrollFrame = window.requestAnimationFrame(function () {
+      tabScrollFrame = 0;
+      renderedActiveTab?.item.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     });
   }
+  renderedActiveTab = selected;
   const reopen = $('btn-reopen-tab');
   if (reopen) reopen.disabled = state.closedTabCount <= 0;
   const menuReopen = $('menu-reopen-tab');
   if (menuReopen) menuReopen.disabled = state.closedTabCount <= 0;
+}
+
+let tabRenderFrame = 0;
+let tabControlsPending = false;
+function scheduleTabRender(controlsChanged) {
+  tabControlsPending ||= controlsChanged;
+  if (tabRenderFrame) return;
+  tabRenderFrame = window.requestAnimationFrame(function () {
+    tabRenderFrame = 0;
+    const updateControls = tabControlsPending;
+    tabControlsPending = false;
+    renderTabs();
+    if (updateControls) renderBrowserControls();
+  });
 }
 
 function renderBrowserControls() {
@@ -1258,6 +1316,7 @@ const PERM_INDICATOR_META = [
 ];
 
 let lastPermissionUrl = null;
+let permissionIndicatorRequest = 0;
 
 function refreshPermissionIndicator(url) {
   const targetUrl = url || '';
@@ -1271,9 +1330,9 @@ function refreshPermissionIndicator(url) {
 // Update the compact permission pill row in the address bar.
 async function updatePermissionIndicator(url) {
   const bar = els.permissionIndicatorBar;
-  if (!bar) return;
-  // Clear existing pills.
-  while (bar.firstChild) bar.removeChild(bar.firstChild);
+  if (!bar || (url && url !== activeTab()?.url)) return;
+  const request = ++permissionIndicatorRequest;
+  clearNode(bar);
   bar.classList.add('hidden');
 
   if (!url || isNewTabUrl(url)) return;
@@ -1291,6 +1350,7 @@ async function updatePermissionIndicator(url) {
     }
   } catch (e) { console.warn('[Permissions] getSitePermissions failed (indicator):', e); }
 
+  if (request !== permissionIndicatorRequest || url !== activeTab()?.url) return;
   const granted = PERM_INDICATOR_META.filter(function (m) {
     return siteData && siteData.permissions && siteData.permissions[m.key] === 'allow';
   });
@@ -2213,9 +2273,9 @@ async function reloadOrStop() {
   const tab = activeTab();
   try {
     if (tab && (tab.crashed || tab.status === 'crashed')) {
-      tab.crashed = false;
-      tab.loading = true;
-      displayHostForTab(tab);
+      const index = state.tabs.indexOf(tab);
+      state.tabs[index] = { ...tab, crashed: false, loading: true };
+      displayHostForTab(state.tabs[index]);
       await invoke('reload');
     } else if (tab && tab.loading) {
       await invoke('stop');
@@ -2236,8 +2296,8 @@ async function toggleMute(tabId, desiredMuted) {
       result = await invoke('muteTab', desiredMuted);
     }
     if (result && result.success === false) throw new Error(result.error || 'Mute was not applied');
-    const tab = state.tabs.find(function (item) { return sameId(item.id, tabId || state.activeTabId); });
-    if (tab) tab.muted = desiredMuted;
+    const index = state.tabs.findIndex(function (item) { return sameId(item.id, tabId || state.activeTabId); });
+    if (index >= 0) state.tabs[index] = { ...state.tabs[index], muted: desiredMuted };
     renderTabs();
     renderBrowserControls();
   } catch (error) {
@@ -2494,7 +2554,32 @@ function historyUrl(item) {
   return String(item.url || '');
 }
 
+let historyDirty = true;
+let historyRequest = 0;
+let historyRefreshTimer = 0;
+
+function historyVisible() {
+  return !els.newTabPage.hidden || drawerPanelVisible('history');
+}
+
+function scheduleHistoryRefresh() {
+  if (!historyDirty || historyRefreshTimer || !historyVisible()) return;
+  historyRefreshTimer = window.setTimeout(function () {
+    historyRefreshTimer = 0;
+    if (historyVisible()) loadHistory();
+  }, 150);
+}
+
+function invalidateHistory() {
+  historyDirty = true;
+  scheduleHistoryRefresh();
+}
+
 async function loadHistory() {
+  window.clearTimeout(historyRefreshTimer);
+  historyRefreshTimer = 0;
+  historyDirty = false;
+  const request = ++historyRequest;
   let history;
   try {
     if (typeof api.getHistory === 'function') {
@@ -2505,9 +2590,20 @@ async function loadHistory() {
   } catch (error) {
     history = [];
   }
+  if (request !== historyRequest) return;
   state.history = Array.isArray(history) ? history.slice().sort(function (a, b) {
     return historyTimestamp(b) - historyTimestamp(a);
   }) : [];
+  renderHistory();
+  renderRecentHistory();
+}
+
+function clearLoadedHistory() {
+  historyRequest += 1;
+  window.clearTimeout(historyRefreshTimer);
+  historyRefreshTimer = 0;
+  historyDirty = false;
+  state.history = [];
   renderHistory();
   renderRecentHistory();
 }
@@ -2520,15 +2616,18 @@ function filteredHistory() {
   });
 }
 
+const historyDateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
 function formatDateTime(value) {
   const date = new Date(Number(value) || value || Date.now());
   if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  return historyDateFormatter.format(date);
 }
 
 function renderHistory() {
-  clearNode(els.historyList);
+  if (!drawerPanelVisible('history')) return;
   const history = filteredHistory();
+  const rows = document.createDocumentFragment();
   history.slice(0, 200).forEach(function (item) {
     const button = createElement('button', 'data-item history-button');
     button.type = 'button';
@@ -2542,8 +2641,9 @@ function renderHistory() {
       const url = historyUrl(item);
       if (url) navigate(url);
     });
-    els.historyList.appendChild(button);
+    rows.appendChild(button);
   });
+  els.historyList.replaceChildren(rows);
   setHidden(els.historyEmpty, history.length > 0);
 }
 
@@ -2574,9 +2674,7 @@ async function clearHistory() {
   try {
     if (typeof api.clearHistory === 'function') await api.clearHistory();
     else await invokeFirst(['clearActivityRecords']);
-    state.history = [];
-    renderHistory();
-    renderRecentHistory();
+    clearLoadedHistory();
     notify('Browsing history cleared', 'success');
   } catch (error) {
     notify('Could not clear history: ' + errorMessage(error), 'error');
@@ -2710,7 +2808,7 @@ function upsertDownload(raw, openPopout) {
     state.dismissedDownloads.delete(String(next.id));
     setDownloadPopoutOpen(true);
   }
-  renderDownloads();
+  renderDownloads(!openPopout);
 }
 
 function isDownloadActive(item) {
@@ -3015,9 +3113,13 @@ async function performDownloadAction(item, action, aliases) {
 }
 
 
-function renderDownloads() {
-  clearNode(els.downloadsList);
+function renderDownloads(refreshPopout = true) {
   const activeCount = state.downloads.filter(isDownloadActive).length;
+  els.downloadBadge.textContent = String(activeCount);
+  setHidden(els.downloadBadge, activeCount === 0);
+  if (refreshPopout && state.downloadPopoutOpen) renderDownloadPopout();
+  if (!drawerPanelVisible('downloads')) return;
+
   const completedCount = state.downloads.filter(isDownloadDone).length;
   const stoppedCount = state.downloads.filter(isDownloadStopped).length;
   const totalBytes = state.downloads.reduce(function (sum, item) {
@@ -3026,9 +3128,8 @@ function renderDownloads() {
   els.downloadsSummary.textContent = state.downloads.length
     ? activeCount + ' active - ' + completedCount + ' finished - ' + stoppedCount + ' stopped - ' + formatByteSize(totalBytes)
     : 'No downloads';
-  els.downloadBadge.textContent = String(activeCount);
-  setHidden(els.downloadBadge, activeCount === 0);
 
+  const rows = document.createDocumentFragment();
   state.downloads.forEach(function (item) {
     const ext = downloadExtension(item);
     const dlState = isDownloadDone(item) ? 'completed' : (isDownloadActive(item) ? String(item.state || 'progressing').toLowerCase() : 'interrupted');
@@ -3071,11 +3172,11 @@ function renderDownloads() {
     appendDownloadActions(actions, item, false);
     main.appendChild(actions);
     row.appendChild(main);
-    els.downloadsList.appendChild(row);
+    rows.appendChild(row);
   });
 
+  els.downloadsList.replaceChildren(rows);
   setHidden(els.downloadsEmpty, state.downloads.length > 0);
-  renderDownloadPopout();
 }
 
 async function clearFinishedDownloads() {
@@ -3163,6 +3264,12 @@ function applyFocusState(info) {
   els.focusSessionsToday.textContent = String(Number(focusStats.sessionsToday) || 0);
   els.focusMinutesToday.textContent = String(Number(focusStats.minutesToday) || 0);
   renderFocusCountdown();
+  if (status === 'active' && !state.focusTicker) {
+    state.focusTicker = window.setInterval(renderFocusCountdown, 1000);
+  } else if (status !== 'active' && state.focusTicker) {
+    window.clearInterval(state.focusTicker);
+    state.focusTicker = null;
+  }
   if (data.completedMode) {
     notify(data.completedMode === 'break'
       ? 'Break complete. Ready for the next work block.'
@@ -3211,6 +3318,10 @@ async function endFocusSession() {
   } catch (error) {
     notify('Could not end focus session: ' + errorMessage(error), 'error');
   }
+}
+
+function drawerPanelVisible(panelName) {
+  return state.drawerOpen && !$('drawer-panel-' + panelName).hidden;
 }
 
 function setDrawerPanel(panelName, focusTab) {
@@ -3536,9 +3647,7 @@ async function clearBrowsingData() {
       await invokeFirst(['clearCache']);
       await invokeFirst(['clearHistory', 'clearActivityRecords']);
     }
-    state.history = [];
-    renderHistory();
-    renderRecentHistory();
+    clearLoadedHistory();
     notify('Browsing data cleared', 'success');
   } catch (error) {
     notify('Could not clear browsing data: ' + errorMessage(error), 'error');
@@ -3874,39 +3983,26 @@ function registerEvent(channel, callback) {
 function registerBrowserEvents() {
   ['tab-created', 'tab-update', 'tab-navigated', 'tab-audio-state'].forEach(function (channel) {
     registerEvent(channel, function (payload) {
-      upsertTab(tabFromPayload(payload));
-      if (channel === 'tab-navigated') {
-        loadHistory();
-        updateBookmarkButton();
-        // Refresh address-bar permission pills on every navigation.
-        const tab = activeTab();
-        if (tab && tab.url) updatePermissionIndicator(tab.url).catch(function (e) { console.warn('[Permissions] indicator update failed (tab-load):', e); });
-      }
+      const update = upsertTab(tabFromPayload(payload));
+      if (update) scheduleTabRender(update.controlsChanged);
+      if (channel === 'tab-navigated') invalidateHistory();
     });
   });
   registerEvent('tab-switched', function (payload) {
-    const tab = tabFromPayload(payload);
-    if (tab && tab.id !== undefined) {
-      upsertTab(tab);
-      if (!state.tabs.some(function (item) { return sameId(item.id, tab.id); })) {
-        refreshBrowserState();
-        return;
-      }
-      state.activeTabId = tab.id;
-      // ── Fix Bug 1 (push path): when the main process broadcasts tab-switched
-      //    (e.g. keyboard shortcut or another renderer path), sync zoom too.
-      if (Number.isFinite(Number(tab.zoom))) {
-        state.zoomFactor = Number(tab.zoom);
-        animateZoomBadge();
-        if (state.zoomPopupOpen) syncZoomPopup();
-      }
-      renderTabs();
-      renderBrowserControls();
-      // Refresh permission indicator for the newly active tab.
-      if (tab.url) updatePermissionIndicator(tab.url).catch(function (e) { console.warn('[Permissions] indicator update failed (tab-activate):', e); });
-    } else {
+    const update = upsertTab(tabFromPayload(payload));
+    if (!update) {
       refreshBrowserState();
+      return;
     }
+    const { tab } = update;
+    state.activeTabId = tab.id;
+    if (Number.isFinite(tab.zoom)) {
+      state.zoomFactor = tab.zoom;
+      animateZoomBadge();
+      if (state.zoomPopupOpen) syncZoomPopup();
+    }
+    renderTabs();
+    renderBrowserControls();
   });
   registerEvent('tab-closed', function (payload) {
     const closedId = payload && typeof payload === 'object' ? payload.id : payload;
@@ -4094,7 +4190,7 @@ async function handleImportBrowser(browserName) {
     const res = await invokeOptional('importBrowserHistory', browserName);
     if (res && res.success) {
       showImportResult('Successfully imported ' + res.count + ' browsing history records from ' + browserName + '!', false);
-      loadHistory();
+      invalidateHistory();
       notify('Imported ' + res.count + ' history items from ' + browserName, 'success');
     } else {
       showImportResult('Could not import history from ' + browserName + '.', true);
@@ -4126,7 +4222,7 @@ async function handleImportHistoryFile() {
     if (!res || res.canceled) return;
     if (res.success) {
       showImportResult('Successfully imported ' + res.count + ' history entries from file!', false);
-      loadHistory();
+      invalidateHistory();
       notify('Imported ' + res.count + ' history items!', 'success');
     } else {
       showImportResult('Import failed: ' + (res.reason || 'Unknown error'), true);
@@ -5085,7 +5181,6 @@ async function initialize() {
   } catch (error) {}
   updateViewLayout();
   renderExtensionToolbar();
-  if (!state.focusTicker) state.focusTicker = window.setInterval(renderFocusCountdown, 1000);
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -5102,15 +5197,6 @@ async function initialize() {
     popout.style.removeProperty('top');
   }
 })();
-
-// Auto-show download popout when a new download starts.
-if (typeof api.on === 'function') {
-  api.on('download-created', function () {
-    if (!state.downloadPopoutOpen) {
-      setDownloadPopoutOpen(true);
-    }
-  });
-}
 
 // ═══════════════════════════════════════════════════════════════════
 // Extension Store — UI logic
