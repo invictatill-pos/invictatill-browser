@@ -142,6 +142,29 @@ test('open tabs share the available strip width instead of overflowing', () => {
   assert.match(css, /@container\s+browser-tab\s*\(max-width:\s*92px\)/);
 });
 
+test('Reading List has accessible save, library, preview, and private-mode surfaces', () => {
+  for (const id of [
+    'btn-reading-save', 'btn-reading-list-rail', 'reading-rail-badge', 'drawer-tab-reading',
+    'drawer-panel-reading', 'reading-search', 'reading-list', 'reading-empty', 'reading-summary',
+    'btn-save-current-reading', 'btn-clear-read-pages', 'reading-private-note',
+    'ntp-reading-section', 'reading-preview-list', 'menu-reading-list',
+  ]) {
+    assert.ok(idSet.has(id), `Missing #${id}`);
+  }
+  assert.match(preloadText(), /getReadingList[\s\S]*get-reading-list/);
+  assert.match(main, /registerHandler\('save-reading-list'/);
+  assert.match(main, /privateInstance\) throw new Error\('Reading List changes are unavailable in private windows'/);
+  assert.match(renderer, /function toggleReadingItem\(/);
+  assert.match(renderer, /function renderReadingPreview\(/);
+  const closeFind = renderer.match(/async function closeFindBar\(\) \{[\s\S]*?\n\}/);
+  assert.ok(closeFind);
+  assert.doesNotMatch(closeFind[0], /importModalBackdrop/);
+});
+
+function preloadText() {
+  return fs.readFileSync(path.join(root, 'preload.js'), 'utf8');
+}
+
 test('downloads use a roomy top-right side panel with usable controls', () => {
   assert.match(css, /\.download-popout\s*{[^}]*\btop:\s*calc\(var\(--chrome-height\)\s*\+\s*8px\);/s);
   assert.match(css, /\.download-popout\s*{[^}]*\bwidth:\s*min\(420px,/s);

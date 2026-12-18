@@ -24,6 +24,17 @@ const els = {
   securityIcon: $('security-icon'),
   securityText: $('security-text'),
   bookmarkButton: $('btn-bookmark-star'),
+  readingSaveButton: $('btn-reading-save'),
+  readingRailButton: $('btn-reading-list-rail'),
+  readingRailBadge: $('reading-rail-badge'),
+  readingBadge: $('reading-badge-count'),
+  readingList: $('reading-list'),
+  readingEmpty: $('reading-empty'),
+  readingSearch: $('reading-search'),
+  readingSummary: $('reading-summary'),
+  readingPrivateNote: $('reading-private-note'),
+  readingPreviewSection: $('ntp-reading-section'),
+  readingPreviewList: $('reading-preview-list'),
   backButton: $('btn-back'),
   forwardButton: $('btn-forward'),
   reloadButton: $('btn-reload'),
@@ -250,6 +261,9 @@ const state = {
   lastLayoutKey: '',
   isFullscreen: false,
   bookmarks: [],
+  readingList: [],
+  readingFilter: 'unread',
+  readingQuery: '',
   tasks: [],
   history: [],
   downloads: [],
@@ -1262,6 +1276,7 @@ function renderBrowserControls() {
   $('btn-save-pdf').disabled = !hasPage;
   updateSecurityIndicator(tab ? tab.url : '');
   updateBookmarkButton();
+  updateReadingListControls();
   updateZoomDisplay();
   refreshPermissionIndicator(tab && !isNewTabUrl(tab.url) ? tab.url : '');
   setTitleStatus(tab && tab.loading ? 'Loading ' + tab.title : '');
@@ -2406,7 +2421,6 @@ async function closeFindBar() {
   state.findTabId = null;
   document.body.classList.remove('find-open');
   setHidden(els.findBar, true);
-  setHidden(els.importModalBackdrop, true);
   els.findResults.textContent = '0/0';
   els.findInput.value = '';
   try { await invokeOptional('stopFind', targetId); } catch (error) {}
@@ -2539,6 +2553,274 @@ async function clearBookmarks() {
     state.bookmarks = previous;
     renderBookmarks();
     notify(errorMessage(error), 'error');
+  }
+}
+
+function isReadingListUrl(url) {
+  try {
+    const parsed = new URL(String(url || ''));
+    return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && !parsed.username && !parsed.password;
+  } catch (error) {
+    return false;
+  }
+}
+
+function readingItemById(id) {
+  return state.readingList.find(function (item) { return sameId(item.id, id); }) || null;
+}
+
+function readingItemForUrl(url) {
+  return state.readingList.find(function (item) { return item.url === url; }) || null;
+}
+
+function unreadReadingCount() {
+  return state.readingList.reduce(function (count, item) { return count + (item.read ? 0 : 1); }, 0);
+}
+
+function readingHost(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '') || 'Saved page';
+  } catch (error) {
+    return 'Saved page';
+  }
+}
+
+function updateReadingListControls() {
+  const tab = activeTab();
+  const url = tab && isReadingListUrl(tab.url) ? tab.url : '';
+  const existing = url ? readingItemForUrl(url) : null;
+  if (els.readingSaveButton) {
+    els.readingSaveButton.disabled = !url || state.isPrivate;
+    els.readingSaveButton.setAttribute('aria-pressed', existing ? 'true' : 'false');
+    els.readingSaveButton.setAttribute('aria-label', existing ? 'Remove from Reading List' : 'Save to Reading List');
+    els.readingSaveButton.title = state.isPrivate
+      ? 'Reading List is unavailable in private windows'
+      : existing ? 'Remove from Reading List' : 'Save to Reading List';
+  }
+  const unread = state.isPrivate ? 0 : unreadReadingCount();
+  const badgeText = unread > 99 ? '99+' : String(unread);
+  if (els.readingRailBadge) {
+    els.readingRailBadge.textContent = badgeText;
+    els.readingRailBadge.setAttribute('aria-label', unread + ' unread Reading List ' + (unread === 1 ? 'page' : 'pages'));
+    setHidden(els.readingRailBadge, unread === 0);
+  }
+  if (els.readingBadge) {
+    els.readingBadge.textContent = badgeText;
+    setHidden(els.readingBadge, unread === 0);
+  }
+  if (els.readingRailButton) {
+    const selected = state.drawerOpen && drawerPanelVisible('reading');
+    els.readingRailButton.classList.toggle('active', selected);
+    els.readingRailButton.setAttribute('aria-expanded', String(selected));
+    els.readingRailButton.setAttribute('aria-label', 'Reading List, ' + unread + ' unread ' + (unread === 1 ? 'page' : 'pages'));
+  }
+  const saveCurrent = $('btn-save-current-reading');
+  if (saveCurrent) {
+    saveCurrent.textContent = existing ? 'Remove current page' : 'Save current page';
+    saveCurrent.disabled = !url || state.isPrivate;
+  }
+  const clearRead = $('btn-clear-read-pages');
+  if (clearRead) clearRead.disabled = state.isPrivate || !state.readingList.some(function (item) { return item.read; });
+  setHidden(els.readingPrivateNote, !state.isPrivate);
+  if (els.readingSummary) {
+    els.readingSummary.textContent = state.isPrivate
+      ? 'Private window'
+      : unread + ' unread · ' + (state.readingList.length - unread) + ' read';
+  }
+}
+
+async function loadReadingList() {
+  try {
+    const items = await invokeFirst(['getReadingList']);
+    state.readingList = Array.isArray(items) ? items : [];
+  } catch (error) {
+    state.readingList = [];
+    notify('Could not load Reading List: ' + errorMessage(error), 'error');
+  }
+  renderReadingList();
+}
+
+async function saveReadingList() {
+  const saved = await invokeFirst(['saveReadingList'], state.readingList);
+  if (Array.isArray(saved)) state.readingList = saved;
+}
+
+async function commitReadingList(previous, failureMessage) {
+  try {
+    await saveReadingList();
+    renderReadingList();
+    return true;
+  } catch (error) {
+    state.readingList = previous;
+    renderReadingList();
+    notify(failureMessage + ': ' + errorMessage(error), 'error');
+    return false;
+  }
+}
+
+async function toggleReadingItem() {
+  const tab = activeTab();
+  if (!tab || !isReadingListUrl(tab.url) || state.isPrivate) return;
+  const previous = state.readingList.slice();
+  const existing = readingItemForUrl(tab.url);
+  if (existing) {
+    state.readingList = state.readingList.filter(function (item) { return item.id !== existing.id; });
+  } else {
+    state.readingList.unshift({
+      id: 'reading-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+      title: formatTabTitle(tab),
+      url: tab.url,
+      createdAt: Date.now(),
+      read: false,
+      readAt: null,
+    });
+  }
+  renderReadingList();
+  const saved = await commitReadingList(previous, 'Could not update Reading List');
+  if (saved) notify(existing ? 'Removed from Reading List' : 'Saved to Reading List', existing ? 'info' : 'success');
+}
+
+async function toggleReadingItemRead(id) {
+  const item = readingItemById(id);
+  if (!item || state.isPrivate) return;
+  const previous = state.readingList.slice();
+  const read = !item.read;
+  state.readingList = state.readingList.map(function (candidate) {
+    return candidate.id === item.id
+      ? Object.assign({}, candidate, { read, readAt: read ? Date.now() : null })
+      : candidate;
+  });
+  renderReadingList();
+  await commitReadingList(previous, 'Could not update this page');
+}
+
+async function removeReadingItem(id) {
+  const item = readingItemById(id);
+  if (!item || state.isPrivate) return;
+  const previous = state.readingList.slice();
+  state.readingList = state.readingList.filter(function (candidate) { return candidate.id !== item.id; });
+  renderReadingList();
+  const saved = await commitReadingList(previous, 'Could not remove this page');
+  if (saved) notify('Page removed from Reading List', 'info');
+}
+
+async function openReadingItem(id) {
+  const item = readingItemById(id);
+  if (!item) return;
+  if (!item.read && !state.isPrivate) {
+    const previous = state.readingList.slice();
+    state.readingList = state.readingList.map(function (candidate) {
+      return candidate.id === item.id
+        ? Object.assign({}, candidate, { read: true, readAt: Date.now() })
+        : candidate;
+    });
+    renderReadingList();
+    await commitReadingList(previous, 'Opened the page, but could not update its read state');
+  }
+  closeDrawer(false);
+  await navigate(item.url);
+}
+
+function createReadingRow(item, preview) {
+  const row = createElement('article', preview ? 'reading-preview-card' : 'reading-item');
+  row.dataset.read = String(Boolean(item.read));
+  const openButton = createElement('button', preview ? 'reading-preview-open' : 'reading-item-open');
+  openButton.type = 'button';
+  openButton.setAttribute('aria-label', 'Read ' + item.title);
+  const icon = createElement('span', 'reading-item-icon', readingHost(item.url).charAt(0).toUpperCase());
+  icon.setAttribute('aria-hidden', 'true');
+  const copy = createElement('span', 'reading-item-copy');
+  copy.append(
+    createElement('span', 'reading-item-title', item.title),
+    createElement('span', 'reading-item-meta', readingHost(item.url) + (item.createdAt ? ' · ' + formatDateTime(item.createdAt) : ''))
+  );
+  openButton.append(icon, copy);
+  openButton.addEventListener('click', function () { openReadingItem(item.id); });
+  row.appendChild(openButton);
+
+  if (!preview) {
+    const actions = createElement('div', 'reading-item-actions');
+    const readButton = createElement('button', 'reading-read-button', item.read ? 'Mark unread' : 'Mark read');
+    readButton.type = 'button';
+    readButton.setAttribute('aria-label', (item.read ? 'Mark ' : 'Mark ') + item.title + (item.read ? ' as unread' : ' as read'));
+    readButton.addEventListener('click', function () { toggleReadingItemRead(item.id); });
+    const removeButton = createElement('button', 'row-action', '✕');
+    removeButton.type = 'button';
+    removeButton.setAttribute('aria-label', 'Remove ' + item.title + ' from Reading List');
+    removeButton.title = 'Remove from Reading List';
+    removeButton.addEventListener('click', function () { removeReadingItem(item.id); });
+    actions.append(readButton, removeButton);
+    row.appendChild(actions);
+  } else {
+    const status = createElement('span', 'reading-preview-status', 'Read now');
+    status.setAttribute('aria-hidden', 'true');
+    row.appendChild(status);
+  }
+  return row;
+}
+
+function renderReadingPreview() {
+  clearNode(els.readingPreviewList);
+  const unread = state.isPrivate ? [] : state.readingList.filter(function (item) { return !item.read; });
+  setHidden(els.readingPreviewSection, unread.length === 0);
+  unread.slice(0, 3).forEach(function (item) {
+    els.readingPreviewList.appendChild(createReadingRow(item, true));
+  });
+}
+
+function filteredReadingItems() {
+  const query = state.readingQuery.trim().toLowerCase();
+  return state.readingList.filter(function (item) {
+    if (state.readingFilter === 'unread' && item.read) return false;
+    if (state.readingFilter === 'read' && !item.read) return false;
+    if (!query) return true;
+    return item.title.toLowerCase().includes(query) || item.url.toLowerCase().includes(query);
+  });
+}
+
+function renderReadingList() {
+  clearNode(els.readingList);
+  const items = state.isPrivate ? [] : filteredReadingItems();
+  items.forEach(function (item) {
+    els.readingList.appendChild(createReadingRow(item, false));
+  });
+  let emptyMessage = 'No saved pages match your search.';
+  if (!state.readingQuery) {
+    if (!state.readingList.length) emptyMessage = 'Your Reading List is empty. Save the current page to read it later.';
+    else if (state.readingFilter === 'unread') emptyMessage = 'You’re all caught up. Nice work.';
+    else if (state.readingFilter === 'read') emptyMessage = 'Pages you open from your Reading List will appear here.';
+  }
+  els.readingEmpty.textContent = emptyMessage;
+  setHidden(els.readingEmpty, state.isPrivate || items.length > 0);
+  setHidden(els.readingList, state.isPrivate);
+  renderReadingPreview();
+  updateReadingListControls();
+}
+
+function openReadingList() {
+  closeMenu(false);
+  openDrawer('reading');
+  window.setTimeout(function () {
+    if (els.readingSearch && !state.isPrivate) els.readingSearch.focus();
+  }, 0);
+}
+
+async function clearReadPages() {
+  const previous = state.readingList.slice();
+  if (state.isPrivate || !previous.some(function (item) { return item.read; })) return;
+  if (!window.confirm('Remove all read pages from your Reading List?')) return;
+  state.readingList = previous.filter(function (item) { return !item.read; });
+  renderReadingList();
+  const saved = await commitReadingList(previous, 'Could not clear read pages');
+  if (saved) notify('Read pages cleared', 'success');
+}
+
+function updateNewTabContext() {
+  const dateLabel = $('ntp-date');
+  if (dateLabel) {
+    dateLabel.textContent = new Intl.DateTimeFormat(undefined, {
+      weekday: 'long', month: 'long', day: 'numeric'
+    }).format(new Date());
   }
 }
 
@@ -3340,10 +3622,13 @@ function setDrawerPanel(panelName, focusTab) {
     panel.hidden = !selected;
   });
   if (panelName === 'tasks') loadTasks();
+  if (panelName === 'reading') renderReadingList();
   if (panelName === 'history') loadHistory();
   if (panelName === 'downloads') loadDownloads();
   if (panelName === 'focus') loadFocusState();
   if (panelName === 'settings') populateBrowserSettings();
+  if (els.toolsRailButton) els.toolsRailButton.classList.toggle('active', state.drawerOpen && panelName !== 'reading');
+  updateReadingListControls();
 }
 
 function openDrawer(panelName) {
@@ -3370,6 +3655,7 @@ function openDrawer(panelName) {
 }
 
 function closeDrawer(restoreFocus) {
+  const readingWasOpen = drawerPanelVisible('reading');
   state.drawerOpen = false;
   document.body.classList.remove('tools-panel-open');
   setHidden(els.drawer, true);
@@ -3379,9 +3665,16 @@ function closeDrawer(restoreFocus) {
     els.toolsRailButton.setAttribute('aria-expanded', 'false');
     els.toolsRailButton.title = 'Open browser tools';
   }
+  if (els.readingRailButton) {
+    els.readingRailButton.classList.remove('active');
+    els.readingRailButton.setAttribute('aria-expanded', 'false');
+  }
   state.lastLayoutKey = '';
   scheduleLayout();
-  if (restoreFocus && els.toolsRailButton) els.toolsRailButton.focus();
+  if (restoreFocus) {
+    const focusTarget = readingWasOpen ? els.readingRailButton : els.toolsRailButton;
+    if (focusTarget) focusTarget.focus();
+  }
 }
 
 function toggleDrawer() {
@@ -3427,6 +3720,8 @@ function browserCommandItems() {
     { kind: 'command', id: 'focus', title: 'Open focus sessions', meta: 'Work from home', keywords: 'timer pomodoro deep work break', run: function () { openDrawer('focus'); } },
     { kind: 'command', id: 'tasks', title: 'Open pending tasks', meta: 'Work from home', keywords: 'todo action items', run: function () { openDrawer('tasks'); } },
     { kind: 'command', id: 'history', title: 'Search browsing history', meta: 'Browser', keywords: 'recent pages', run: function () { openDrawer('history'); } },
+    { kind: 'command', id: 'reading-list', title: 'Open Reading List', meta: 'Library', keywords: 'saved later unread articles bookmarks', run: openReadingList },
+    { kind: 'command', id: 'save-reading', title: tab && readingItemForUrl(tab.url) ? 'Remove current page from Reading List' : 'Save current page to Reading List', meta: 'Library', keywords: 'read later save article unread', disabled: !tab || !isReadingListUrl(tab.url) || state.isPrivate, run: toggleReadingItem },
     { kind: 'command', id: 'downloads', title: 'Open downloads', meta: 'Browser', keywords: 'files download', run: function () { openDrawer('downloads'); } },
     { kind: 'command', id: 'settings', title: 'Open settings', meta: 'Browser', keywords: 'preferences update', run: function () { openDrawer('settings'); } },
     { kind: 'command', id: 'passwords', title: 'Passwords & autofill', meta: 'Browser', keywords: 'credentials logins saved passwords', run: openPasswordsModal },
@@ -4290,6 +4585,14 @@ function wireUi() {
   bindClick('btn-reload', reloadOrStop);
   bindClick('btn-home', function () { navigate(state.settings.homepage || 'about:blank'); });
   bindClick('btn-bookmark-star', toggleBookmark);
+  bindClick('btn-reading-save', toggleReadingItem);
+  bindClick('btn-save-current-reading', toggleReadingItem);
+  bindClick('btn-reading-list-rail', function () {
+    if (state.drawerOpen && drawerPanelVisible('reading')) closeDrawer(true);
+    else openReadingList();
+  });
+  bindClick('ntp-open-reading-btn', openReadingList);
+  bindClick('btn-clear-read-pages', clearReadPages);
   bindClick('btn-mute', function () {
     closeMenu(true);
     const tab = activeTab();
@@ -4660,6 +4963,22 @@ function wireUi() {
   bindClick('btn-clear-history', clearHistory);
   bindClick('btn-clear-downloads', clearFinishedDownloads);
 
+  els.readingSearch.addEventListener('input', function () {
+    state.readingQuery = els.readingSearch.value;
+    renderReadingList();
+  });
+  document.querySelectorAll('[data-reading-filter]').forEach(function (button) {
+    button.addEventListener('click', function () {
+      state.readingFilter = button.dataset.readingFilter;
+      document.querySelectorAll('[data-reading-filter]').forEach(function (candidate) {
+        const selected = candidate === button;
+        candidate.classList.toggle('active', selected);
+        candidate.setAttribute('aria-pressed', String(selected));
+      });
+      renderReadingList();
+    });
+  });
+
   $('browser-settings-form').addEventListener('submit', saveBrowserSettings);
   bindClick('btn-private-window', openPrivateWindow);
   bindClick('btn-print-page', printPage);
@@ -4670,6 +4989,7 @@ function wireUi() {
   bindClick('menu-chatgpt', openChatGpt);
   bindClick('menu-command-center', function () { closeMenu(); openCommandPalette(); });
   bindClick('menu-history', function () { closeMenu(); openDrawer('history'); });
+  bindClick('menu-reading-list', openReadingList);
   bindClick('menu-focus', function () { closeMenu(); openDrawer('focus'); });
   bindClick('menu-tasks', function () { closeMenu(); openDrawer('tasks'); });
   bindClick('menu-duplicate-tab', function () {
@@ -5145,6 +5465,7 @@ async function initialize() {
   wireUi();
   applyTheme();
   applyCompactNav(localStorage.getItem('invicta-compact-nav') === 'true');
+  updateNewTabContext();
   updateMemoryStats();
   window.setInterval(updateMemoryStats, 15000);
   registerBrowserEvents();
@@ -5163,6 +5484,7 @@ async function initialize() {
   await Promise.all([
     loadSettings(),
     loadBookmarks(),
+    loadReadingList(),
     loadTasks(),
     loadHistory(),
     loadDownloads(),
@@ -5177,6 +5499,7 @@ async function initialize() {
       state.isPrivate = Boolean(privateState);
       setMode(state.isPrivate ? 'private' : state.engineMode);
       configureActivityTracking();
+      renderReadingList();
     }
   } catch (error) {}
   updateViewLayout();

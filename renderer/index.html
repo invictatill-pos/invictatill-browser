@@ -91,6 +91,9 @@
         <div id="address-suggestions" class="address-suggestions hidden" role="listbox"></div>
         <!-- Permission indicator pills shown when site has active permissions -->
         <div id="permission-indicator-bar" class="permission-indicator-bar hidden" role="group" aria-label="Active site permissions"></div>
+        <button class="omnibox-action reading-save-action" id="btn-reading-save" type="button" aria-label="Save to Reading List" aria-pressed="false" title="Save to Reading List">
+          <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.2h9.2c.45 0 .8.35.8.8v12.4l-5-3-5 3V4c0-.45.35-.8.8-.8Z" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"></path><path class="reading-save-plus" d="M10 6v4m-2-2h4" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"></path></svg>
+        </button>
         <button class="omnibox-action" id="btn-bookmark-star" type="button" aria-label="Bookmark this page" aria-pressed="false" title="Bookmark this page (Ctrl+D)">
           <svg width="17" height="17" viewBox="0 0 20 20" aria-hidden="true"><path id="bookmark-star-path" d="m10 2.2 2.25 4.55 5.02.73-3.63 3.54.86 5-4.5-2.36L5.5 16l.86-4.98-3.63-3.54 5.02-.73L10 2.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"></path></svg>
         </button>
@@ -165,6 +168,11 @@
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"></rect><path d="M4 9h16m-10 0v11"></path></svg>
       <span class="app-rail-label">Tools</span>
     </button>
+    <button class="app-rail-button" id="btn-reading-list-rail" type="button" aria-label="Open Reading List" aria-expanded="false" aria-controls="workspace-drawer" title="Reading List">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5h12v17l-6-3.8-6 3.8v-17Z"></path><path d="M9 8h6m-6 3.5h4"></path></svg>
+      <span class="app-rail-badge hidden" id="reading-rail-badge" aria-label="Unread Reading List pages">0</span>
+      <span class="app-rail-label">Reading List</span>
+    </button>
     <div class="sidebar-site-list" id="sidebar-site-list" role="group" aria-label="Added websites"></div>
     <button class="app-rail-button" id="btn-add-sidebar-site" type="button" aria-label="Add website to sidebar" aria-haspopup="dialog" title="Add website to sidebar">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
@@ -210,7 +218,7 @@
       <div class="ntp-content">
         <div class="ntp-hero">
           <span class="ntp-logo" aria-hidden="true">✦</span>
-          <p class="eyebrow">Your space</p>
+          <p class="eyebrow" id="ntp-date">Your space</p>
           <h1 id="new-tab-heading">A little room to focus.</h1>
           <p class="ntp-subtitle" id="ntp-subtitle">Search the web, or pick up where you left off.</p>
         </div>
@@ -258,6 +266,17 @@
               <span>Stack Overflow</span>
             </button>
           </div>
+        </section>
+
+        <section class="ntp-section ntp-reading hidden" id="ntp-reading-section" aria-labelledby="ntp-reading-heading">
+          <div class="section-heading compact">
+            <div>
+              <p class="eyebrow">Saved for later</p>
+              <h2 id="ntp-reading-heading">Continue reading</h2>
+            </div>
+            <button class="text-button" id="ntp-open-reading-btn" type="button">View all</button>
+          </div>
+          <div class="reading-preview-list" id="reading-preview-list"></div>
         </section>
 
         <details class="ntp-library" id="ntp-library">
@@ -429,6 +448,7 @@
     </div>
     <div class="drawer-tabs" role="tablist" aria-label="Workspace sections">
       <button class="drawer-tab active" id="drawer-tab-tasks" type="button" role="tab" aria-selected="true" aria-controls="drawer-panel-tasks" tabindex="0" data-panel="tasks">Tasks <span class="count-badge" id="task-badge-count">0</span></button>
+      <button class="drawer-tab" id="drawer-tab-reading" type="button" role="tab" aria-selected="false" aria-controls="drawer-panel-reading" tabindex="-1" data-panel="reading">Reading <span class="count-badge hidden" id="reading-badge-count">0</span></button>
       <button class="drawer-tab" id="drawer-tab-activity" type="button" role="tab" aria-selected="false" aria-controls="drawer-panel-activity" tabindex="-1" data-panel="activity">Activity</button>
       <button class="drawer-tab" id="drawer-tab-focus" type="button" role="tab" aria-selected="false" aria-controls="drawer-panel-focus" tabindex="-1" data-panel="focus">Focus</button>
       <button class="drawer-tab" id="drawer-tab-history" type="button" role="tab" aria-selected="false" aria-controls="drawer-panel-history" tabindex="-1" data-panel="history">History</button>
@@ -453,6 +473,35 @@
         <p class="settings-status" id="task-scan-status" role="status" hidden></p>
         <div class="data-list" id="pending-tasks-list"></div>
         <p class="empty-state" id="tasks-empty">No tasks yet.</p>
+      </section>
+
+      <section class="drawer-panel" id="drawer-panel-reading" role="tabpanel" aria-labelledby="drawer-tab-reading" data-panel="reading" hidden>
+        <div class="reading-panel-intro">
+          <span class="reading-panel-icon" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5h12v17l-6-3.8-6 3.8v-17Z"></path><path d="M9 8h6m-6 3.5h4"></path></svg>
+          </span>
+          <div>
+            <h3>Your Reading List</h3>
+            <p>Save pages now. Read them when you have time.</p>
+          </div>
+        </div>
+        <div class="search-row reading-search-row">
+          <label class="visually-hidden" for="reading-search">Search Reading List</label>
+          <input id="reading-search" type="search" autocomplete="off" placeholder="Search saved pages">
+          <button class="secondary-button compact" id="btn-save-current-reading" type="button">Save current page</button>
+        </div>
+        <div class="segmented-control reading-filter" role="group" aria-label="Reading List filter">
+          <button class="segment active" type="button" data-reading-filter="unread" aria-pressed="true">Unread</button>
+          <button class="segment" type="button" data-reading-filter="read" aria-pressed="false">Read</button>
+          <button class="segment" type="button" data-reading-filter="all" aria-pressed="false">All pages</button>
+        </div>
+        <div class="list-toolbar reading-list-toolbar">
+          <p id="reading-summary" role="status" aria-live="polite">0 unread pages</p>
+          <button class="danger-text-button" id="btn-clear-read-pages" type="button">Clear read</button>
+        </div>
+        <div class="reading-list" id="reading-list"></div>
+        <p class="empty-state" id="reading-empty">No unread pages. Save the current page to read it later.</p>
+        <p class="privacy-note reading-private-note hidden" id="reading-private-note">Reading List is unavailable in private windows. Open a regular window to save and revisit pages.</p>
       </section>
 
       <section class="drawer-panel" id="drawer-panel-activity" role="tabpanel" aria-labelledby="drawer-tab-activity" data-panel="activity" hidden>
@@ -667,6 +716,7 @@
     <div class="menu-separator" role="separator"></div>
     <button role="menuitem" type="button" id="menu-chatgpt">Open ChatGPT <kbd>Ctrl+Shift+G</kbd></button>
     <button role="menuitem" type="button" id="menu-history">History</button>
+    <button role="menuitem" type="button" id="menu-reading-list">Reading List</button>
     <button role="menuitem" type="button" id="menu-focus">Focus session</button>
     <button role="menuitem" type="button" id="menu-tasks">Tasks</button>
     <details class="menu-disclosure" id="menu-tab-actions" role="none">

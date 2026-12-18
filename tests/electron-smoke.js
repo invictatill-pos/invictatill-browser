@@ -465,6 +465,74 @@ async function main() {
     );
     log('Data documents and local file paths open in normal tabs');
 
+    await window.locator('#btn-reading-save').click();
+    let readingItems = await poll(
+      () => window.evaluate(() => window.electronAPI.getReadingList()),
+      (items) => items.length === 1 && items[0].url === pageUrl && items[0].read === false,
+    );
+    assert.equal(readingItems[0].title, 'Invicta smoke page');
+    await window.locator('#btn-reading-list-rail').click();
+    await window.locator('#drawer-panel-reading').waitFor({ state: 'visible' });
+    assert.equal(await window.locator('#reading-list .reading-item').count(), 1);
+    assert.match(await window.locator('#reading-rail-badge').textContent(), /1/);
+    await window.locator('#reading-search').fill('no matching saved page');
+    await window.locator('#reading-empty').waitFor({ state: 'visible' });
+    assert.equal(await window.locator('#reading-list .reading-item').count(), 0);
+    await window.locator('#reading-search').fill('Invicta smoke');
+    assert.equal(await window.locator('#reading-list .reading-item').count(), 1);
+    await capture('08-reading-list.png');
+
+    await window.locator('#reading-list .reading-read-button').click();
+    await window.locator('[data-reading-filter="read"]').click();
+    await poll(
+      () => window.evaluate(() => window.electronAPI.getReadingList()),
+      (items) => items.length === 1 && items[0].read === true && items[0].readAt,
+    );
+    assert.equal(await window.locator('#reading-list .reading-item').count(), 1);
+    await window.locator('#reading-list .reading-item-open').click();
+    await window.locator('#workspace-drawer').waitFor({ state: 'hidden' });
+    await poll(
+      () => window.evaluate(() => window.electronAPI.getBrowserState()),
+      (state) => state.activeTabId === active.id && state.tabs.find((tab) => tab.id === active.id)?.url === pageUrl,
+    );
+
+    await window.locator('#btn-reading-list-rail').click();
+    await window.locator('#drawer-panel-reading').waitFor({ state: 'visible' });
+    await window.locator('[data-reading-filter="read"]').click();
+    await window.locator('#reading-list .reading-read-button').click();
+    await poll(
+      () => window.evaluate(() => window.electronAPI.getReadingList()),
+      (items) => items.length === 1 && items[0].read === false,
+    );
+    await window.locator('#btn-close-drawer').click();
+    await window.locator('#btn-new-tab').click();
+    await window.locator('#ntp-reading-section').waitFor({ state: 'visible' });
+    assert.equal(await window.locator('#reading-preview-list .reading-preview-card').count(), 1);
+    await capture('08b-continue-reading.png');
+    await window.locator('#reading-preview-list .reading-preview-open').click();
+    await poll(
+      () => window.evaluate(() => window.electronAPI.getReadingList()),
+      (items) => items.length === 1 && items[0].read === true,
+    );
+    const persistedReadingItems = JSON.parse(
+      fs.readFileSync(path.join(profileDir, 'invictatill-data.json'), 'utf8'),
+    ).reading_list_v1 || [];
+    assert.equal(persistedReadingItems.length, 1);
+    assert.equal(persistedReadingItems[0].url, pageUrl);
+    assert.equal(persistedReadingItems[0].read, true);
+    // The Continue Reading card opened pageUrl in the new-tab tab. Close it so
+    // later URL-based helpers target the original tab's webContents.
+    const previewState = await window.evaluate(() => window.electronAPI.getBrowserState());
+    assert.notEqual(previewState.activeTabId, active.id);
+    assert.equal(previewState.tabs.find((tab) => tab.id === previewState.activeTabId)?.url, pageUrl);
+    await window.evaluate((id) => window.electronAPI.closeTab(id), previewState.activeTabId);
+    await window.evaluate((id) => window.electronAPI.switchTab(id), active.id);
+    await poll(
+      () => window.evaluate(() => window.electronAPI.getBrowserState()),
+      (state) => state.activeTabId === active.id,
+    );
+    log('Reading List save, search, filters, read state, new-tab preview, and local persistence verified');
+
     const editorFindUrl = `${pageUrl}editor-find`;
     await window.evaluate((url) => window.electronAPI.navigate(url), editorFindUrl);
     await poll(

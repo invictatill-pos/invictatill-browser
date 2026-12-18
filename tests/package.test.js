@@ -27,9 +27,12 @@ test('browser uses a supported Chromium baseline and safe release defaults', () 
   assert.ok(packageJson.build.files.includes('updater-controller.js'));
   assert.ok(packageJson.build.files.includes('focus-controller.js'));
   assert.ok(packageJson.build.files.includes('workspace-state.js'));
+  assert.ok(packageJson.build.files.includes('reading-list.js'));
   assert.ok(packageJson.build.files.includes('remote-preload.js'));
-  assert.equal(packageJson.overrides['fast-uri'], '3.1.8');
+  assert.equal(packageJson.overrides['fast-uri'], '3.1.9');
   assert.equal(packageJson.overrides['js-yaml'], '4.3.2');
+  assert.equal(packageJson.overrides['electron-updater'].semver, '7.8.6');
+  assert.equal(packageJson.devDependencies.electron, '43.10.1');
 });
 
 test('verification scripts are release prerequisites', () => {

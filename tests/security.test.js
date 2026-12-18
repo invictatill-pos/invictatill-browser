@@ -156,6 +156,19 @@ test('ChatGPT selection action copies text on command and excludes password fiel
   assert.doesNotMatch(remotePreload, /open-chatgpt|contextBridge|exposeInMainWorld|Authorization\s*:/i);
 });
 
+test('Reading List persists only validated public web pages outside private mode', () => {
+  const main = read('main.js');
+  const preload = read('preload.js');
+  const model = read('reading-list.js');
+  assert.match(main, /normalizeReadingList\(store\.get\('reading_list_v1', \[\]\), \{ allowInvalid: true \}\)/);
+  assert.match(main, /if \(privateInstance\) return \[\]/);
+  assert.match(main, /privateInstance\) throw new Error\('Reading List changes are unavailable in private windows'/);
+  assert.match(preload, /saveReadingList: \(items\) => ipcRenderer\.invoke\('save-reading-list', items\)/);
+  assert.match(model, /parsed\.protocol !== 'https:' && parsed\.protocol !== 'http:'/);
+  assert.match(model, /parsed\.username \|\| parsed\.password/);
+  assert.match(model, /MAX_READING_ITEMS = 1000/);
+});
+
 test('WhatsApp compatibility is isolated to its sandboxed persistent surface', () => {
   const main = read('main.js');
   const preload = read('preload.js');

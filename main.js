@@ -30,6 +30,7 @@ const {
   serializeWorkspaceMemory,
 } = require('./workspace-state');
 const { createExtensionManager } = require('./extension-manager');
+const { normalizeReadingList } = require('./reading-list');
 
 // Enforce Chromium's renderer sandbox before app.ready.
 app.enableSandbox();
@@ -148,6 +149,7 @@ const popupOwnerTabIds = new Map();
 const configuredDeviceSessions = new WeakSet();
 let historyRecords = [];
 let downloadRecords = [];
+let readingListRecords = [];
 let permissionGrants = {};
 let extensionManager = null;
 
@@ -3968,6 +3970,7 @@ function loadPersistentBrowserData() {
     downloadRecords = Array.isArray(storedDownloads)
       ? storedDownloads.map(sanitizeDownloadRecord).filter(Boolean).slice(-MAX_DOWNLOADS)
       : [];
+    readingListRecords = normalizeReadingList(store.get('reading_list_v1', []), { allowInvalid: true });
   }
   if (privateInstance) {
     permissionGrants = {};
@@ -4148,19 +4151,19 @@ async function clearBrowsingData(options) {
 function getReleaseDetails() {
   return {
     version: app.getVersion(),
-    releaseDate: '2026-11-19',
-    title: 'Gmail & Heavy SPA Stability and Memory Performance',
-    intro: 'Fixes Gmail and heavy web application crashes, and optimizes memory and tab resilience.',
+    releaseDate: '2026-12-18',
+    title: 'Reading List and a more focused browser experience',
+    intro: 'Save pages for later, pick up where you left off, and enjoy a cleaner, more polished browser.',
     features: [
-      'Uncapped V8 JavaScript heap headroom so complex web apps like Gmail, Google Chat, and Google Meet load reliably without out-of-memory aborts.',
-      'Isolated multi-process renderer architecture preventing background tab crashes from affecting active workspaces.',
-      'Active tabs and audible media/meeting tabs are protected from background timer throttling.',
-      'Accurate real-time RAM metrics in the titlebar reflecting actual private working set memory.',
+      'A persistent Reading List with one-click save, search, unread filters, and read/unread controls.',
+      'Continue Reading cards on the new-tab page and Reading List commands in the command palette.',
+      'Refined light and dark themes, clearer active states, and a more spacious, responsive tools panel.',
+      'Updated Electron and updater dependencies with validated, local-only Reading List storage.',
     ],
     bugFixes: [
-      'Resolved repeated "This tab stopped responding" crashes on Gmail and Google Workspace services.',
-      'Restored one-click instant recovery from page crashes with full process re-initialization.',
-      'Re-enabled Chromium native memory pressure notifications to naturally trim cache during system memory constraints.',
+      'Closing Find in page no longer dismisses the browsing-data import dialog.',
+      'Reading List changes are blocked in private windows and saved URLs reject embedded credentials or non-web schemes.',
+      'Improved keyboard focus restoration and responsive behavior for Reading List and browser tools.',
     ],
   };
 }
@@ -4655,6 +4658,16 @@ function registerIpcHandlers() {
     const bookmarks = value.map(sanitizeBookmark);
     if (store) store.set('bookmarks', bookmarks);
     return true;
+  });
+  registerHandler('get-reading-list', () => {
+    if (privateInstance) return [];
+    return normalizeReadingList(readingListRecords, { allowInvalid: true });
+  });
+  registerHandler('save-reading-list', (event, value) => {
+    if (privateInstance) throw new Error('Reading List changes are unavailable in private windows');
+    readingListRecords = normalizeReadingList(value);
+    if (store) store.set('reading_list_v1', readingListRecords);
+    return readingListRecords;
   });
   registerHandler('get-settings', () => {
     const settings = store ? store.get('settings', {}) : {};

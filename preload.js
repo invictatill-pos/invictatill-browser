@@ -194,6 +194,8 @@ const api = {
   // Bookmarks/settings and workspace records.
   getBookmarks: () => ipcRenderer.invoke('get-bookmarks'),
   saveBookmarks: (bookmarks) => ipcRenderer.invoke('save-bookmarks', bookmarks),
+  getReadingList: () => ipcRenderer.invoke('get-reading-list'),
+  saveReadingList: (items) => ipcRenderer.invoke('save-reading-list', items),
   getSettings: () => ipcRenderer.invoke('get-settings'),
   saveSettings: (settings) => ipcRenderer.invoke('save-settings', settings),
   logActivity: (item) => ipcRenderer.invoke('log-activity', item),
