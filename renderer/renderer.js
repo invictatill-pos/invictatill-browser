@@ -2747,7 +2747,10 @@ function createReadingRow(item, preview) {
   const host = readingHost(item.url);
   const initial = host.match(/[a-z]/i);
   const icon = createElement('span', 'reading-item-icon', initial ? initial[0].toUpperCase() : '');
-  if (!initial) icon.appendChild(createBookmarkGlyph());
+  if (!initial) {
+    icon.classList.add('reading-item-icon-glyph');
+    icon.appendChild(createBookmarkGlyph());
+  }
   icon.setAttribute('aria-hidden', 'true');
   const copy = createElement('span', 'reading-item-copy');
   copy.append(
