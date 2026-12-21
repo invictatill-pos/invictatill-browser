@@ -301,6 +301,23 @@ function createElement(tag, className, textValue) {
   return node;
 }
 
+function createBookmarkGlyph() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.9');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M6 4h12v16l-6-4-6 4Z');
+  svg.appendChild(path);
+  return svg;
+}
+
 function clearNode(node) {
   if (node) node.replaceChildren();
 }
@@ -2727,7 +2744,10 @@ function createReadingRow(item, preview) {
   const openButton = createElement('button', preview ? 'reading-preview-open' : 'reading-item-open');
   openButton.type = 'button';
   openButton.setAttribute('aria-label', 'Read ' + item.title);
-  const icon = createElement('span', 'reading-item-icon', readingHost(item.url).charAt(0).toUpperCase());
+  const host = readingHost(item.url);
+  const initial = host.match(/[a-z]/i);
+  const icon = createElement('span', 'reading-item-icon', initial ? initial[0].toUpperCase() : '');
+  if (!initial) icon.appendChild(createBookmarkGlyph());
   icon.setAttribute('aria-hidden', 'true');
   const copy = createElement('span', 'reading-item-copy');
   copy.append(
